@@ -1,4 +1,4 @@
-// Package benchmarks compares norm with GORM and hand-written pgx on one table.
+// Package benchmarks compares norm with GORM and hand-written pgx on the same tables.
 // It is a separate module so GORM never becomes a dependency of norm.
 package benchmarks
 
@@ -21,6 +21,8 @@ const (
 	maxConns  = 8
 	seedRows  = 1000
 	batchSize = 500
+	// relations: seedRows authors with postsPerAuthor posts each
+	postsPerAuthor = 10
 	// synchronous_commit=off keeps WAL fsync time from hiding the client cost of writes.
 	defaultDSN = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=norm_bench sslmode=disable synchronous_commit=off"
 )
@@ -52,7 +54,7 @@ func run(m *testing.M) (int, error) {
 		return 0, err
 	}
 	defer kn.Close() //nolint:errcheck
-	if err := kn.AutoMigrate(&User{}); err != nil {
+	if err := kn.AutoMigrate(&User{}, &Author{}, &Post{}); err != nil {
 		return 0, err
 	}
 	gormDB, err = openGorm(dsn, &gorm.Config{})
@@ -104,11 +106,31 @@ func reset(b *testing.B, n int) {
 	}
 }
 
-// each runs op for every variant on a freshly seeded table. prepare returns the timed step.
+// resetRelations loads fresh authors with ids 1..seedRows and their posts.
+func resetRelations(b *testing.B) {
+	b.Helper()
+	for _, sql := range []string{
+		"TRUNCATE authors, posts RESTART IDENTITY",
+		fmt.Sprintf("INSERT INTO authors (name) SELECT 'author ' || i FROM generate_series(1, %d) i", seedRows),
+		fmt.Sprintf("INSERT INTO posts (author_id, title) SELECT a.id, 'post ' || i FROM generate_series(1, %d) i, authors a", postsPerAuthor),
+		"VACUUM ANALYZE authors",
+		"VACUUM ANALYZE posts",
+	} {
+		if _, err := kn.Pool().Exec(b.Context(), sql); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// each runs op for every variant on a freshly seeded users table. prepare returns the timed step.
 func each(b *testing.B, prepare func(b *testing.B, v variant) func() error) {
+	eachSeeded(b, func(b *testing.B) { reset(b, seedRows) }, prepare)
+}
+
+func eachSeeded(b *testing.B, seed func(b *testing.B), prepare func(b *testing.B, v variant) func() error) {
 	for _, v := range variants {
 		b.Run(v.name, func(b *testing.B) {
-			reset(b, seedRows)
+			seed(b)
 			step := prepare(b, v)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -214,6 +236,65 @@ func BenchmarkUpsertExisting(b *testing.B) {
 			b.Fatal(err)
 		}
 		return func() error { return v.upsert(b.Context(), key) }
+	})
+}
+
+// benchmarkDelete deletes a new row in every step. It uses b.N, because b.Loop does not say how many
+// rows that takes.
+func benchmarkDelete(b *testing.B, soft bool) {
+	for _, v := range variants {
+		b.Run(v.name, func(b *testing.B) {
+			rows := max(b.N, seedRows)
+			reset(b, rows)
+			remove, wantLeft, wantTrashed := v.hardDelete, rows-b.N, 0
+			if soft {
+				remove, wantLeft, wantTrashed = v.softDelete, rows, b.N
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if err := remove(b.Context(), int64(i+1)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			var left, trashed int
+			if err := kn.Pool().QueryRow(b.Context(), "SELECT COUNT(*), COUNT(deleted_at) FROM users").Scan(&left, &trashed); err != nil {
+				b.Fatal(err)
+			}
+			if left != wantLeft || trashed != wantTrashed {
+				b.Fatalf("%d steps left %d rows, %d of them soft-deleted; want %d and %d", b.N, left, trashed, wantLeft, wantTrashed)
+			}
+		})
+	}
+}
+
+func BenchmarkDelete(b *testing.B)     { benchmarkDelete(b, false) }
+func BenchmarkSoftDelete(b *testing.B) { benchmarkDelete(b, true) }
+
+// BenchmarkEagerLoad100 loads 100 authors and all their posts.
+func BenchmarkEagerLoad100(b *testing.B) {
+	eachSeeded(b, resetRelations, func(b *testing.B, v variant) func() error {
+		return func() error {
+			authors, posts, err := v.eagerLoad(b.Context(), 100)
+			if err == nil && (authors != 100 || posts != 100*postsPerAuthor) {
+				return fmt.Errorf("%s: got %d authors with %d posts", v.name, authors, posts)
+			}
+			return err
+		}
+	})
+}
+
+// BenchmarkLazyLoad loads the posts of one author.
+func BenchmarkLazyLoad(b *testing.B) {
+	eachSeeded(b, resetRelations, func(b *testing.B, v variant) func() error {
+		return func() error {
+			posts, err := v.lazyLoad(b.Context(), 500)
+			if err == nil && posts != postsPerAuthor {
+				return fmt.Errorf("%s: got %d posts", v.name, posts)
+			}
+			return err
+		}
 	})
 }
 
