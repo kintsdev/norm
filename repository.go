@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -133,11 +132,17 @@ func (r *repo[T]) write(ctx context.Context, action AuditAction, query string) (
 	return n, err
 }
 
-// writeByKey is write for a statement that changes the row with a key, whose WHERE clause it adds. It
-// is an error if there is no such row.
-func (r *repo[T]) writeByKey(ctx context.Context, action AuditAction, key rowKey, query string, args ...any) error {
-	where, args := key.where(args)
-	query += where
+// writeByKey is write for a statement that changes the row with a key: before, the table, after and the
+// WHERE clause of the key. It is an error if there is no such row.
+func (r *repo[T]) writeByKey(ctx context.Context, action AuditAction, key rowKey, before, after string, args []any) error {
+	table := r.tableName()
+	var sb strings.Builder
+	sb.Grow(len(before) + len(table) + len(after) + keySize*len(key.columns))
+	sb.WriteString(before)
+	sb.WriteString(table)
+	sb.WriteString(after)
+	args = key.write(&sb, args)
+	query := sb.String()
 	n, err := r.run(ctx, query, args)
 	if err == nil && n == 0 {
 		err = errNotFound()
@@ -161,9 +166,9 @@ func (r *repo[T]) Create(ctx context.Context, entity *T) error {
 			return err
 		}
 	}
-	row := insertFields(v, false)
-	insert := r.insertSQL("", row)
-	err = r.retry(ctx, func() error { return r.insert(ctx, insert, v, row) })
+	columns := insertColumnsOf(v, false)
+	insert := statement{kn: r.kn, query: r.insertSQL(columns, 1, nil), args: columns.args(v)}
+	err = r.retry(ctx, func() error { return r.insert(ctx, insert, v, columns) })
 	r.auditInsert(ctx, AuditActionCreate, v, entity, insert.query, err)
 	if err != nil {
 		return err
@@ -184,23 +189,38 @@ func (r *repo[T]) retry(ctx context.Context, fn func() error) error {
 	return r.kn.withRetry(ctx, fn)
 }
 
-// insertSQL builds the INSERT of rows that have the same columns. onConflict may hold more SQL.
-func (r *repo[T]) insertSQL(onConflict string, rows ...insertRow) statement {
-	columns, filled := rows[0].columns, rows[0].filled
-	args := make([]any, 0, len(rows)*len(columns))
+// onConflict says what an INSERT does with a row that exists: it updates columns of it
+type onConflict struct {
+	mapping          *core.StructMapping
+	columns, updates []string
+}
+
+// insertSQL builds the INSERT of a number of rows
+func (r *repo[T]) insertSQL(columns insertColumns, rows int, conflict *onConflict) string {
+	table := r.tableName()
 	var sb strings.Builder
-	sb.WriteString("INSERT INTO " + r.tableName())
-	if len(columns) == 0 {
+	size := 64 + len(table)
+	for _, f := range columns.written {
+		size += len(f.Quoted) + len(", ") + rows*len("$1234, ")
+	}
+	for _, f := range columns.filled {
+		size += len(f.Quoted) + len(", ")
+	}
+	sb.Grow(size)
+	sb.WriteString("INSERT INTO ")
+	sb.WriteString(table)
+	if len(columns.written) == 0 {
 		sb.WriteString(" DEFAULT VALUES")
 	} else {
-		sb.WriteString(" (" + strings.Join(quoteIdentifiers(columns), ", ") + ") VALUES ")
+		sb.WriteString(" (")
+		writeColumns(&sb, columns.written)
+		sb.WriteString(") VALUES ")
 		n := 0
-		for i, row := range rows {
-			args = append(args, row.args...)
-			if i > 0 {
+		for row := range rows {
+			if row > 0 {
 				sb.WriteString(", ")
 			}
-			for c := range columns {
+			for c := range columns.written {
 				if n++; c == 0 {
 					sb.WriteByte('(')
 				} else {
@@ -211,16 +231,48 @@ func (r *repo[T]) insertSQL(onConflict string, rows ...insertRow) statement {
 			sb.WriteByte(')')
 		}
 	}
-	sb.WriteString(onConflict)
-	if len(filled) > 0 {
-		sb.WriteString(" RETURNING " + strings.Join(quoteIdentifiers(filled), ", "))
+	if conflict != nil {
+		conflict.write(&sb)
 	}
-	return statement{kn: r.kn, query: sb.String(), args: args}
+	if len(columns.filled) > 0 {
+		sb.WriteString(" RETURNING ")
+		writeColumns(&sb, columns.filled)
+	}
+	return sb.String()
+}
+
+func writeColumns(sb *strings.Builder, fields []*core.Field) {
+	for i, f := range fields {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(f.Quoted)
+	}
+}
+
+func (c *onConflict) write(sb *strings.Builder) {
+	sb.WriteString(" ON CONFLICT (")
+	for i, column := range c.columns {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(c.mapping.Quote(column))
+	}
+	sb.WriteString(") DO UPDATE SET ")
+	for i, column := range c.updates {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		quoted := c.mapping.Quote(column)
+		sb.WriteString(quoted)
+		sb.WriteString(" = EXCLUDED.")
+		sb.WriteString(quoted)
+	}
 }
 
 // insert runs the INSERT of one row and sets the fields of v that the database filled in
-func (r *repo[T]) insert(ctx context.Context, s statement, v reflect.Value, row insertRow) error {
-	if len(row.filled) == 0 {
+func (r *repo[T]) insert(ctx context.Context, s statement, v reflect.Value, columns insertColumns) error {
+	if len(columns.filled) == 0 {
 		_, err := s.exec(ctx, r.exec)
 		return err
 	}
@@ -276,31 +328,34 @@ type batchInsert struct {
 	statement
 	from, to int
 	values   []reflect.Value
-	filled   []string
+	columns  insertColumns
 }
 
 // batchInserts writes as many neighbours with the same columns as possible in one statement. The
 // number of rows is a power of two, so that batches of any length share few prepared statements.
 func (r *repo[T]) batchInserts(values []reflect.Value) []batchInsert {
 	const maxRows, maxArgs = 128, 65535
-	rows := make([]insertRow, len(values))
-	for i, v := range values {
-		rows[i] = insertFields(v, false)
-	}
 	var inserts []batchInsert
-	for from, same := 0, 0; from < len(rows); {
-		columns := rows[from].columns
-		for same = max(same, from+1); same < len(rows) && slices.Equal(rows[same].columns, columns); same++ {
+	var columns insertColumns
+	var query string // for size rows with these columns
+	for from, same, size := 0, 0, 0; from < len(values); from += size {
+		if from == same { // the first row with other columns
+			columns, size = insertColumnsOf(values[from], false), 0
+			for same++; same < len(values) && columns.fit(values[same]); same++ {
+			}
 		}
-		size := 1 // DEFAULT VALUES is always a single row
-		for len(columns) > 0 && size*2 <= min(maxRows, same-from, maxArgs/len(columns)) {
-			size *= 2
+		rows := 1 // DEFAULT VALUES is always a single row
+		for n := len(columns.written); n > 0 && rows*2 <= min(maxRows, same-from, maxArgs/n); {
+			rows *= 2
 		}
-		to := from + size
+		if rows != size {
+			size, query = rows, r.insertSQL(columns, rows, nil)
+		}
+		written := values[from : from+size]
 		inserts = append(inserts, batchInsert{
-			statement: r.insertSQL("", rows[from:to]...), from: from, to: to, values: values[from:to], filled: rows[from].filled,
+			kn: r.kn, query: query, args: columns.args(written...),
+			from: from, to: from + size, values: written, columns: columns,
 		})
-		from = to
 	}
 	return inserts
 }
@@ -334,18 +389,19 @@ func (r *repo[T]) sendInserts(ctx context.Context, begin txBeginner, inserts []b
 // fields stay zero.
 func (b batchInsert) read(ctx context.Context, results pgx.BatchResults) error {
 	next := 0
+	var scanner structScanner
 	n, err := b.rows(ctx, queryOf(results), 0, func(rows pgx.Rows) error {
 		if next == len(b.values) {
 			return errors.New("insert returned more rows than it was given")
 		}
-		scanner := structScanner{row: b.values[next]}
+		scanner.into(b.values[next])
 		next++
 		return scanner.scan(rows)
 	})
-	if err == nil && n < len(b.values) && len(b.filled) > 0 {
+	if err == nil && n < len(b.values) {
 		for _, v := range b.values {
-			for _, column := range b.filled {
-				v.FieldByIndex(core.StructMapper(v.Type()).FieldsByColumn[strings.ToLower(column)].Index).SetZero()
+			for _, f := range b.columns.filled {
+				v.FieldByIndex(f.Index).SetZero()
 			}
 		}
 	}
@@ -355,61 +411,69 @@ func (b batchInsert) read(ctx context.Context, results pgx.BatchResults) error {
 // rowKey selects a row by its primary key
 type rowKey struct {
 	id      any // what users see: the value, or a map by column for a composite key
-	columns []string
-	values  []any
+	columns []core.Field
 }
 
-// keyOf returns the key that the id given to a method stands for. Without a primary key the column is
-// id, which the table may have even if the model does not.
+// keySize is roughly how much SQL write adds for each column of a key
+const keySize = 32
+
+// idColumn is the key of a model without one. The table may have it even if the model does not.
+var idColumn = []core.Field{{Column: "id", Quoted: `"id"`}}
+
+// keyOf returns the key that the id given to a method stands for
 func keyOf(m *core.StructMapping, id any) (rowKey, error) {
-	switch len(m.PrimaryKeys) {
+	key := rowKey{id, m.PrimaryKeys}
+	switch len(key.columns) {
 	case 0:
-		return rowKey{id, []string{"id"}, []any{id}}, nil
+		key.columns = idColumn
+		return key, nil
 	case 1:
-		return rowKey{id, []string{m.PrimaryKeys[0].Column}, []any{id}}, nil
+		return key, nil
 	}
-	key := rowKey{id: id}
 	values, _ := id.(map[string]any)
-	for _, pk := range m.PrimaryKeys {
-		if value, ok := values[pk.Column]; ok {
-			key.values = append(key.values, value)
-		}
-		key.columns = append(key.columns, pk.Column)
+	names := make([]string, len(key.columns))
+	complete := len(values) == len(key.columns)
+	for i, pk := range key.columns {
+		names[i] = pk.Column
+		_, given := values[pk.Column]
+		complete = complete && given
 	}
-	if len(key.values) != len(key.columns) || len(values) != len(key.columns) {
-		return key, &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("the id of a composite key must be a map[string]any with exactly the columns %s", strings.Join(key.columns, ", "))}
+	if !complete {
+		return key, &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("the id of a composite key must be a map[string]any with exactly the columns %s", strings.Join(names, ", "))}
 	}
 	return key, nil
 }
 
-// entityKey returns the key of an entity
+// entityKey returns the key of an entity whose model has one
 func entityKey(m *core.StructMapping, v reflect.Value) rowKey {
 	if len(m.PrimaryKeys) == 1 {
-		pk := m.PrimaryKeys[0]
-		value := v.FieldByIndex(pk.Index).Interface()
-		return rowKey{value, []string{pk.Column}, []any{value}}
+		return rowKey{fieldValue(v, &m.PrimaryKeys[0]), m.PrimaryKeys}
 	}
 	id := map[string]any{}
-	for _, pk := range m.PrimaryKeys {
-		id[pk.Column] = v.FieldByIndex(pk.Index).Interface()
+	for i := range m.PrimaryKeys {
+		id[m.PrimaryKeys[i].Column] = fieldValue(v, &m.PrimaryKeys[i])
 	}
-	key, _ := keyOf(m, id) // has every column
-	return key
+	return rowKey{id, m.PrimaryKeys}
 }
 
-// where returns the WHERE clause of the key, numbered after args, and args with the values of the key
-func (k rowKey) where(args []any) (string, []any) {
-	var sb strings.Builder
-	for i, column := range k.columns {
+// write adds the WHERE clause of the key to a statement and the values of the key to its args
+func (k rowKey) write(sb *strings.Builder, args []any) []any {
+	for i := range k.columns {
+		column, value := &k.columns[i], k.id
+		if len(k.columns) > 1 {
+			value = k.id.(map[string]any)[column.Column]
+		}
 		if i == 0 {
 			sb.WriteString(" WHERE ")
 		} else {
 			sb.WriteString(" AND ")
 		}
-		sb.WriteString(quoteQualified(column) + " = ")
-		sqlutil.WritePlaceholder(&sb, len(args)+i+1)
+		args = append(args, value)
+		sb.WriteString(column.Quoted)
+		sb.WriteString(" = ")
+		sqlutil.WritePlaceholder(sb, len(args))
 	}
-	return sb.String(), slices.Concat(args, k.values)
+	return args
 }
 
 // GetByID returns the row with an id. Like in all methods that take an id, it is a map[string]any
@@ -423,11 +487,40 @@ func (r *repo[T]) GetByID(ctx context.Context, id any) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	conditions := make([]Condition, len(key.columns))
-	for i, column := range key.columns {
-		conditions[i] = Eq(quoteQualified(column), key.values[i])
+	table := r.tableName()
+	var sb strings.Builder
+	sb.Grow(64 + len(table) + keySize*len(key.columns))
+	sb.WriteString("SELECT * FROM ")
+	sb.WriteString(table)
+	args := key.write(&sb, make([]any, 0, len(key.columns)))
+	if c := r.mode.condition(); m.HasSoftDelete && c != "" {
+		sb.WriteString(" AND ")
+		sb.WriteString(c)
 	}
-	return r.FindOne(ctx, conditions...)
+	sb.WriteString(" LIMIT 1")
+	return r.one(ctx, statement{kn: r.kn, query: sb.String(), args: args})
+}
+
+// one returns the first row of a statement. It reads it right into the entity.
+func (r *repo[T]) one(ctx context.Context, s statement) (*T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	entity := new(T)
+	v := reflect.ValueOf(entity).Elem()
+	for v.Kind() == reflect.Pointer { // T may be a pointer, too
+		v.Set(reflect.New(v.Type().Elem()))
+		v = v.Elem()
+	}
+	scanner := structScanner{row: v}
+	n, err := s.rows(ctx, r.exec.Query, 1, scanner.scan)
+	if err == nil && n == 0 {
+		err = errNotFound()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return entity, nil
 }
 
 // Update writes all fields of an entity to its row. If the model has a version column, it returns an
@@ -448,33 +541,40 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 		return &ORMError{Code: ErrCodeValidation, Message: "no primary key"}
 	}
 
-	sets := []string{}
-	args := []any{}
-	bind := func(f core.Field) string {
-		args = append(args, v.FieldByIndex(f.Index).Interface())
-		return fmt.Sprintf("%s = $%d", quoteQualified(f.Column), len(args))
+	key, table := entityKey(m, v), r.tableName()
+	var sb strings.Builder
+	sb.Grow(64 + len(table) + assignmentSize*len(m.Fields) + keySize*len(key.columns))
+	args := make([]any, 0, len(m.Fields)+1)
+	bind := func(f *core.Field) {
+		args = append(args, fieldValue(v, f))
+		sb.WriteString(f.Quoted)
+		sb.WriteString(" = ")
+		sqlutil.WritePlaceholder(&sb, len(args))
 	}
-	isKey := func(f core.Field) bool {
+	isKey := func(f *core.Field) bool {
 		return slices.ContainsFunc(m.PrimaryKeys, func(pk core.Field) bool { return pk.Column == f.Column })
 	}
-	for _, f := range m.Fields {
-		switch quoted := quoteQualified(f.Column); {
-		case isKey(f):
-		case f.Column == m.VersionColumn: // optimistic locking
-			sets = append(sets, fmt.Sprintf("%s = %s + 1", quoted, quoted))
-		case f.OnUpdateNow:
-			sets = append(sets, quoted+" = NOW()")
-		default:
-			sets = append(sets, bind(f))
+	sb.WriteString("UPDATE ")
+	sb.WriteString(table)
+	separator := " SET "
+	for i := range m.Fields {
+		f := &m.Fields[i]
+		if isKey(f) {
+			continue
+		}
+		sb.WriteString(separator)
+		separator = ", "
+		if !writeComputed(&sb, m, f) {
+			bind(f)
 		}
 	}
-	key := entityKey(m, v)
-	where, args := key.where(args)
+	args = key.write(&sb, args)
 	version, versioned := m.FieldsByColumn[strings.ToLower(m.VersionColumn)]
 	if versioned { // optimistic locking: only match the version the entity was loaded with
-		where += " AND " + bind(version)
+		sb.WriteString(" AND ")
+		bind(&version)
 	}
-	query := fmt.Sprintf("UPDATE %s SET %s%s", r.tableName(), strings.Join(sets, ", "), where)
+	query := sb.String()
 	affected, err := r.run(ctx, query, args)
 	if err == nil && affected == 0 {
 		err = errNotFound()
@@ -494,6 +594,27 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 		return au.AfterUpdate(ctx)
 	}
 	return nil
+}
+
+// assignmentSize is roughly how much SQL it takes to set one column
+const assignmentSize = 24
+
+// writeComputed writes the assignment of a column that an UPDATE does not take from the entity: the
+// version and on_update:now() columns. It returns false for all others.
+func writeComputed(sb *strings.Builder, m *core.StructMapping, f *core.Field) bool {
+	switch {
+	case f.Column == m.VersionColumn: // optimistic locking
+		sb.WriteString(f.Quoted)
+		sb.WriteString(" = ")
+		sb.WriteString(f.Quoted)
+		sb.WriteString(" + 1")
+	case f.OnUpdateNow:
+		sb.WriteString(f.Quoted)
+		sb.WriteString(" = NOW()")
+	default:
+		return false
+	}
+	return true
 }
 
 // increment adds 1 to an integer field
@@ -520,28 +641,50 @@ func (r *repo[T]) UpdatePartial(ctx context.Context, id any, fields map[string]a
 	if err != nil {
 		return err
 	}
-	sets := []string{}
-	args := []any{}
-	given := map[string]bool{}
-	for _, col := range slices.Sorted(maps.Keys(fields)) { // same order, same prepared statement
-		args = append(args, fields[col])
-		sets = append(sets, fmt.Sprintf("%s = $%d", quoteQualified(col), len(args)))
-		given[strings.ToLower(col)] = true
+	columns := make([]string, 0, len(fields))
+	for column := range fields {
+		columns = append(columns, column)
 	}
-	for _, f := range m.Fields {
-		quoted := quoteQualified(f.Column)
-		switch {
-		case given[strings.ToLower(f.Column)]:
-		case f.OnUpdateNow:
-			sets = append(sets, quoted+" = NOW()")
-		case f.Column == m.VersionColumn && len(fields) > 0:
-			sets = append(sets, fmt.Sprintf("%s = %s + 1", quoted, quoted))
+	slices.Sort(columns) // same order, same prepared statement
+	var sb strings.Builder
+	sb.Grow(assignmentSize * (len(fields) + 2))
+	args := make([]any, 0, len(fields)+len(key.columns))
+	separator := " SET "
+	for _, column := range columns {
+		args = append(args, fields[column])
+		sb.WriteString(separator)
+		separator = ", "
+		sb.WriteString(m.Quote(column))
+		sb.WriteString(" = ")
+		sqlutil.WritePlaceholder(&sb, len(args))
+	}
+	for i := range m.Fields {
+		f := &m.Fields[i]
+		isVersion := f.Column == m.VersionColumn
+		if !isVersion && !f.OnUpdateNow || isVersion && len(fields) == 0 ||
+			slices.ContainsFunc(columns, func(given string) bool { return strings.EqualFold(given, f.Column) }) {
+			continue
 		}
+		sb.WriteString(separator)
+		separator = ", "
+		writeComputed(&sb, m, f)
 	}
-	if len(sets) == 0 {
+	if sb.Len() == 0 {
 		return nil
 	}
-	return r.writeByKey(ctx, AuditActionUpdate, key, fmt.Sprintf("UPDATE %s SET %s", r.tableName(), strings.Join(sets, ", ")), args...)
+	return r.writeByKey(ctx, AuditActionUpdate, key, "UPDATE ", sb.String(), args)
+}
+
+// hookModel returns the zero-value model that hooks taking an id run on. Without such a hook it is nil,
+// which implements neither of them.
+func hookModel[T, Before, After any]() any {
+	model := any((*T)(nil))
+	_, before := model.(Before)
+	_, after := model.(After)
+	if before || after {
+		return any(new(T))
+	}
+	return nil
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id any) error {
@@ -553,14 +696,13 @@ func (r *repo[T]) Delete(ctx context.Context, id any) error {
 	if err != nil {
 		return err
 	}
-	// hooks that take an id run on a zero-value model
-	model := any(new(T))
+	model := hookModel[T, BeforeDelete, AfterDelete]()
 	if bd, ok := model.(BeforeDelete); ok {
 		if err := bd.BeforeDelete(ctx, id); err != nil {
 			return err
 		}
 	}
-	if err := r.writeByKey(ctx, AuditActionDelete, key, "DELETE FROM "+r.tableName()); err != nil {
+	if err := r.writeByKey(ctx, AuditActionDelete, key, "DELETE FROM ", "", nil); err != nil {
 		return err
 	}
 	if ad, ok := model.(AfterDelete); ok {
@@ -578,13 +720,13 @@ func (r *repo[T]) SoftDelete(ctx context.Context, id any) error {
 	if err != nil {
 		return err
 	}
-	model := any(new(T))
+	model := hookModel[T, BeforeSoftDelete, AfterSoftDelete]()
 	if bsd, ok := model.(BeforeSoftDelete); ok {
 		if err := bsd.BeforeSoftDelete(ctx, id); err != nil {
 			return err
 		}
 	}
-	if err := r.writeByKey(ctx, AuditActionSoftDelete, key, "UPDATE "+r.tableName()+" SET deleted_at = NOW()"); err != nil {
+	if err := r.writeByKey(ctx, AuditActionSoftDelete, key, "UPDATE ", " SET deleted_at = NOW()", nil); err != nil {
 		return err
 	}
 	if asd, ok := model.(AfterSoftDelete); ok {
@@ -610,13 +752,13 @@ func (r *repo[T]) Restore(ctx context.Context, id any) error {
 	if err != nil {
 		return err
 	}
-	model := any(new(T))
+	model := hookModel[T, BeforeRestore, AfterRestore]()
 	if br, ok := model.(BeforeRestore); ok {
 		if err := br.BeforeRestore(ctx, id); err != nil {
 			return err
 		}
 	}
-	if err := r.writeByKey(ctx, AuditActionRestore, key, "UPDATE "+r.tableName()+" SET deleted_at = NULL"); err != nil {
+	if err := r.writeByKey(ctx, AuditActionRestore, key, "UPDATE ", " SET deleted_at = NULL", nil); err != nil {
 		return err
 	}
 	if ar, ok := model.(AfterRestore); ok {
@@ -629,7 +771,7 @@ func (r *repo[T]) PurgeTrashed(ctx context.Context) (int64, error) {
 	if _, err := r.softDeleteModel("purge"); err != nil {
 		return 0, err
 	}
-	model := any(new(T))
+	model := hookModel[T, BeforePurgeTrashed, AfterPurgeTrashed]()
 	if bp, ok := model.(BeforePurgeTrashed); ok {
 		if err := bp.BeforePurgeTrashed(ctx); err != nil {
 			return 0, err
@@ -678,14 +820,11 @@ func (r *repo[T]) FindOne(ctx context.Context, conditions ...Condition) (*T, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.fetch(ctx, qb.Limit(1))
-	if err != nil {
-		return nil, err
+	query, args := qb.Limit(1).buildSelect()
+	if qb.err != nil {
+		return nil, qb.err
 	}
-	if len(rows) == 0 {
-		return nil, errNotFound()
-	}
-	return rows[0], nil
+	return r.one(ctx, qb.statement(query, args))
 }
 
 func (r *repo[T]) Count(ctx context.Context, conditions ...Condition) (int64, error) {
@@ -693,11 +832,9 @@ func (r *repo[T]) Count(ctx context.Context, conditions ...Condition) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	var rows []struct{ Count int64 }
-	if err := qb.Select("COUNT(*)").Find(ctx, &rows); err != nil || len(rows) == 0 {
-		return 0, err
-	}
-	return rows[0].Count, nil
+	var n int64
+	_, err = qb.Select("COUNT(*)").read(ctx, 1, func(rows pgx.Rows) error { return rows.Scan(&n) })
+	return n, err
 }
 
 func (r *repo[T]) Exists(ctx context.Context, conditions ...Condition) (bool, error) {
@@ -705,9 +842,8 @@ func (r *repo[T]) Exists(ctx context.Context, conditions ...Condition) (bool, er
 	if err != nil {
 		return false, err
 	}
-	var rows []map[string]any
-	err = qb.Select("1").Limit(1).Find(ctx, &rows)
-	return len(rows) > 0, err
+	n, err := qb.Select("1").Limit(1).read(ctx, 1, func(pgx.Rows) error { return nil })
+	return n > 0, err
 }
 
 // PageRequest describes pagination and ordering
@@ -727,43 +863,55 @@ type Page[T any] struct {
 
 // FindPage returns a page of results and total count with the same filters, in one round trip
 func (r *repo[T]) FindPage(ctx context.Context, page PageRequest, conditions ...Condition) (Page[T], error) {
-	count, err := r.query(conditions...)
-	if err != nil {
-		return Page[T]{}, err
-	}
 	items, err := r.query(conditions...)
 	if err != nil {
 		return Page[T]{}, err
 	}
-	var total []struct{ Count int64 }
+	count := *items // the same filters
+	result := Page[T]{Limit: page.Limit, Offset: page.Offset}
 	var rows []T
+	appendRow, err := rowAppender(&rows, page.Limit)
+	if err != nil {
+		return Page[T]{}, err
+	}
 	if err := findTogether(ctx,
-		find{count.Select("COUNT(*)"), &total},
-		find{items.OrderBy(page.OrderBy).Limit(page.Limit).Offset(page.Offset), &rows},
+		find{count.Select("COUNT(*)"), func(rows pgx.Rows) error { return rows.Scan(&result.Total) }},
+		find{items.OrderBy(page.OrderBy).Limit(page.Limit).Offset(page.Offset), appendRow},
 	); err != nil {
 		return Page[T]{}, err
 	}
-	result := Page[T]{Items: pointers(rows), Limit: page.Limit, Offset: page.Offset}
-	if len(total) > 0 {
-		result.Total = total[0].Count
-	}
+	result.Items = pointers(rows)
 	return result, nil
 }
 
 // CreateCopyFrom performs bulk insert using pgx CopyFrom for high-throughput writes.
 // columns must be provided in db column names order.
 func (r *repo[T]) CreateCopyFrom(ctx context.Context, entities []*T, columns ...string) (int64, error) {
-	if _, err := r.model(); err != nil {
+	m, err := r.model()
+	if err != nil {
 		return 0, err
 	}
-	rows := make([][]any, 0, len(entities))
-	for _, e := range entities {
-		vals, err := r.extractValuesByColumns(e, columns)
-		if err != nil {
+	fields := make([]core.Field, len(columns))
+	for i, column := range columns {
+		f, ok := m.FieldsByColumn[strings.ToLower(column)]
+		if !ok {
+			return 0, &ORMError{Code: ErrCodeInvalidColumn, Message: fmt.Sprintf("unknown column: %s", column)}
+		}
+		fields[i] = f
+	}
+	values := make([]reflect.Value, len(entities))
+	for i, e := range entities {
+		if values[i], err = structValue(e); err != nil {
 			return 0, err
 		}
-		rows = append(rows, vals)
 	}
+	row := make([]any, len(fields)) // pgx is done with a row before it asks for the next one
+	rows := pgx.CopyFromSlice(len(values), func(i int) ([]any, error) {
+		for c := range fields {
+			row[c] = fieldValue(values[i], &fields[c])
+		}
+		return row, nil
+	})
 	copier, ok := target(r.exec, false).(copier)
 	if !ok {
 		return 0, &ORMError{Code: ErrCodeValidation, Message: "executor does not support COPY"}
@@ -771,28 +919,11 @@ func (r *repo[T]) CreateCopyFrom(ctx context.Context, entities []*T, columns ...
 	table, _ := core.TableName(reflect.TypeFor[T]())
 	query := fmt.Sprintf("COPY %s (%s) FROM STDIN", r.tableName(), strings.Join(quoteIdentifiers(columns), ", "))
 	started := time.Now()
-	n, err := copier.CopyFrom(ctx, pgx.Identifier{table}, columns, pgx.CopyFromRows(rows))
+	n, err := copier.CopyFrom(ctx, pgx.Identifier{table}, columns, rows)
 	statement{kn: r.kn, query: query}.observe(ctx, "exec", started, err)
 	err = wrapPgError(err, query, nil)
 	r.audit(ctx, AuditActionCreate, nil, nil, query, err)
 	return n, err
-}
-
-func (r *repo[T]) extractValuesByColumns(entity *T, columns []string) ([]any, error) {
-	v, err := structValue(entity)
-	if err != nil {
-		return nil, err
-	}
-	fields := core.StructMapper(v.Type()).FieldsByColumn
-	out := make([]any, len(columns))
-	for i, col := range columns {
-		f, ok := fields[strings.ToLower(col)]
-		if !ok {
-			return nil, &ORMError{Code: ErrCodeInvalidColumn, Message: fmt.Sprintf("unknown column: %s", col)}
-		}
-		out[i] = v.FieldByIndex(f.Index).Interface()
-	}
-	return out, nil
 }
 
 // Upsert performs INSERT ... ON CONFLICT (...) DO UPDATE SET col = EXCLUDED.col for given columns. Like
@@ -809,14 +940,11 @@ func (r *repo[T]) Upsert(ctx context.Context, entity *T, conflictCols []string, 
 			return err
 		}
 	}
-	setParts := make([]string, 0, len(updateCols))
-	for _, quoted := range quoteIdentifiers(updateCols) {
-		setParts = append(setParts, fmt.Sprintf("%s = EXCLUDED.%s", quoted, quoted))
-	}
 	// columns the caller names are written even when zero; the rest fall back to their DB default
-	row := insertFields(v, false, slices.Concat(conflictCols, updateCols)...)
-	insert := r.insertSQL(fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(quoteIdentifiers(conflictCols), ", "), strings.Join(setParts, ", ")), row)
-	err = r.insert(ctx, insert, v, row)
+	columns := insertColumnsOf(v, false, slices.Concat(conflictCols, updateCols)...)
+	conflict := onConflict{core.StructMapper(v.Type()), conflictCols, updateCols}
+	insert := statement{kn: r.kn, query: r.insertSQL(columns, 1, &conflict), args: columns.args(v)}
+	err = r.insert(ctx, insert, v, columns)
 	r.auditInsert(ctx, AuditActionUpsert, v, entity, insert.query, err)
 	if err != nil {
 		return err

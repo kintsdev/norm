@@ -4,12 +4,15 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+
+	sqlutil "github.com/kintsdev/norm/internal/sqlutil"
 )
 
 // Field maps one struct field to a column. Unexported and ignored fields have none.
 type Field struct {
 	Index         []int
 	Column        string
+	Quoted        string // the column as SQL
 	PrimaryKey    bool
 	AutoIncrement bool
 	HasDefault    bool // has a default: token
@@ -46,6 +49,7 @@ func StructMapper(t reflect.Type) *StructMapping {
 			continue
 		}
 		f := Field{Index: sf.Index, Column: Column(sf)}
+		f.Quoted = sqlutil.QuoteQualified(f.Column)
 		for _, token := range SplitTag(tag) {
 			switch {
 			case token == "primary_key", strings.HasPrefix(strings.ToLower(token), "primary_key:"):
@@ -74,6 +78,14 @@ func StructMapper(t reflect.Type) *StructMapping {
 	}
 	structMappingCache.Store(t, m)
 	return m
+}
+
+// Quote returns a column as SQL. It does not have to be one of the struct.
+func (m *StructMapping) Quote(column string) string {
+	if f, ok := m.FieldsByColumn[column]; ok && f.Column == column {
+		return f.Quoted
+	}
+	return sqlutil.QuoteQualified(column)
 }
 
 // Deref strips all pointers from a type

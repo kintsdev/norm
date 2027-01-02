@@ -153,6 +153,19 @@ func SplitTopLevel(s string, sep byte) []string {
 	return append(parts, s[start:])
 }
 
+// positions yields where b is in sql outside of quotes and comments
+func positions(sql string, b byte) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for i := 0; i < len(sql); i++ {
+			if end := SkipQuoted(sql, i); end > i {
+				i = end - 1
+			} else if sql[i] == b && !yield(i) {
+				return
+			}
+		}
+	}
+}
+
 // rewrite copies sql and calls fn at each trigger byte outside quotes and comments. fn writes the
 // replacement and returns how many bytes of sql it stands for; 0 keeps the trigger as it is.
 func rewrite(sql string, trigger byte, fn func(out *strings.Builder, i int) int) string {
@@ -162,21 +175,34 @@ func rewrite(sql string, trigger byte, fn func(out *strings.Builder, i int) int)
 	var out strings.Builder
 	out.Grow(len(sql) + 16)
 	copied := 0
-	for i := 0; i < len(sql); {
-		if end := SkipQuoted(sql, i); end > i {
-			i = end
-			continue
-		}
-		if sql[i] == trigger {
+	for i := range positions(sql, trigger) {
+		if i >= copied { // not a part of the last replacement
 			out.WriteString(sql[copied:i])
-			n := fn(&out, i)
-			copied = i + n
-			i += max(n-1, 0)
+			copied = i + fn(&out, i)
 		}
-		i++
 	}
 	out.WriteString(sql[copied:])
 	return out.String()
+}
+
+// QuoteIdentifier puts an identifier in double quotes and doubles those inside of it
+func QuoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// QuoteQualified quotes each part of a name such as schema.table
+func QuoteQualified(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return name
+	}
+	if !strings.Contains(name, ".") {
+		return QuoteIdentifier(strings.TrimSpace(name))
+	}
+	parts := strings.Split(name, ".")
+	for i, p := range parts {
+		parts[i] = QuoteIdentifier(strings.TrimSpace(p))
+	}
+	return strings.Join(parts, ".")
 }
 
 // WritePlaceholder writes $n
@@ -189,17 +215,28 @@ func WritePlaceholder(out *strings.Builder, n int) {
 // ConvertQMarks numbers the '?' placeholders $start, $start+1, ... and returns how many there were.
 // "??" stands for a literal '?', such as the JSONB operator. Existing $n stay untouched.
 func ConvertQMarks(sql string, start int) (string, int) {
-	count := 0
-	converted := rewrite(sql, '?', func(out *strings.Builder, i int) int {
-		if strings.HasPrefix(sql[i:], "??") {
-			out.WriteByte('?')
-			return 2
+	if strings.IndexByte(sql, '?') < 0 {
+		return sql, 0
+	}
+	// Almost every condition comes through here. Without the callback of rewrite, out is on the stack.
+	var out strings.Builder
+	out.Grow(len(sql) + 16)
+	count, copied := 0, 0
+	for i := range positions(sql, '?') {
+		switch {
+		case i < copied: // the second one of "??"
+		case strings.HasPrefix(sql[i:], "??"):
+			out.WriteString(sql[copied : i+1])
+			copied = i + 2
+		default:
+			out.WriteString(sql[copied:i])
+			WritePlaceholder(&out, start+count)
+			count++
+			copied = i + 1
 		}
-		WritePlaceholder(out, start+count)
-		count++
-		return 1
-	})
-	return converted, count
+	}
+	out.WriteString(sql[copied:])
+	return out.String(), count
 }
 
 // UnescapeQMarks turns "??" into '?' in SQL without arguments, where a single '?' is no placeholder

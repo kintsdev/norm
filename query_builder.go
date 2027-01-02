@@ -62,6 +62,17 @@ type QueryBuilder struct {
 // qbSoftDeleteMode controls soft-delete scoping for QueryBuilder
 type qbSoftDeleteMode int
 
+// condition returns the condition of the mode on a table with a deleted_at column, if there is one
+func (mode qbSoftDeleteMode) condition() string {
+	switch mode {
+	case qbSoftModeOnlyTrashed:
+		return "deleted_at IS NOT NULL"
+	case qbSoftModeDefault:
+		return "deleted_at IS NULL"
+	}
+	return ""
+}
+
 const (
 	qbSoftModeDefault qbSoftDeleteMode = iota
 	qbSoftModeWithTrashed
@@ -79,27 +90,11 @@ func (kn *KintsNorm) Model(model any) *QueryBuilder {
 }
 
 // QuoteIdentifier safely quotes a SQL identifier by wrapping in double quotes and escaping embedded quotes
-func QuoteIdentifier(identifier string) string {
-	// escape existing double quotes by doubling them
-	esc := strings.ReplaceAll(identifier, "\"", "\"\"")
-	return `"` + esc + `"`
-}
-
-// quoteQualified handles schema-qualified names by quoting each part separated by '.'
-func quoteQualified(name string) string {
-	if strings.TrimSpace(name) == "" {
-		return name
-	}
-	parts := strings.Split(name, ".")
-	for i, p := range parts {
-		parts[i] = QuoteIdentifier(strings.TrimSpace(p))
-	}
-	return strings.Join(parts, ".")
-}
+func QuoteIdentifier(identifier string) string { return sqlutil.QuoteIdentifier(identifier) }
 
 // TableQ sets the table using quoted identifier(s) (supports schema-qualified like schema.table)
 func (qb *QueryBuilder) TableQ(name string) *QueryBuilder {
-	qb.table = quoteQualified(name)
+	qb.table = sqlutil.QuoteQualified(name)
 	// unknown model; do not assume soft-delete
 	qb.modelHasSoftDelete = false
 	return qb
@@ -108,7 +103,7 @@ func (qb *QueryBuilder) TableQ(name string) *QueryBuilder {
 // SelectQ appends quoted column identifiers
 func (qb *QueryBuilder) SelectQ(columns ...string) *QueryBuilder {
 	for _, c := range columns {
-		qb.columns = append(qb.columns, quoteQualified(c))
+		qb.columns = append(qb.columns, sqlutil.QuoteQualified(c))
 	}
 	return qb
 }
@@ -329,7 +324,7 @@ func quoteIdentifiers(names []string) []string {
 	}
 	quoted := make([]string, len(names))
 	for i, name := range names {
-		quoted[i] = quoteQualified(name)
+		quoted[i] = sqlutil.QuoteQualified(name)
 	}
 	return quoted
 }
@@ -353,14 +348,10 @@ func (qb *QueryBuilder) buildSelect() (string, []any) {
 		sb.WriteString(" ")
 		sb.WriteString(strings.Join(qb.joins, " "))
 	}
-	conditions := slices.Clip(qb.wheres) // so that append copies
-	if qb.modelHasSoftDelete {
-		switch qb.qbSoftMode {
-		case qbSoftModeOnlyTrashed:
-			conditions = append(conditions, "deleted_at IS NOT NULL")
-		case qbSoftModeDefault:
-			conditions = append(conditions, "deleted_at IS NULL")
-		}
+	var onStack [8]string // enough for most queries
+	conditions := append(onStack[:0], qb.wheres...)
+	if c := qb.qbSoftMode.condition(); qb.modelHasSoftDelete && c != "" {
+		conditions = append(conditions, c)
 	}
 	args := slices.Clip(qb.args)
 	if keyset, keysetArgs := qb.buildKeysetPredicate(len(args)); keyset != "" {
@@ -398,11 +389,23 @@ func writeWhere(sb *strings.Builder, conditions []string) {
 		} else {
 			sb.WriteString(" AND ")
 		}
-		if len(conditions) > 1 && strings.Contains(strings.ToLower(c), "or") {
-			c = "(" + c + ")"
+		if len(conditions) > 1 && mayContainOr(c) {
+			sb.WriteByte('(')
+			sb.WriteString(c)
+			sb.WriteByte(')')
+		} else {
+			sb.WriteString(c)
 		}
-		sb.WriteString(c)
 	}
+}
+
+func mayContainOr(condition string) bool {
+	for i := 1; i < len(condition); i++ {
+		if condition[i]|0x20 == 'r' && condition[i-1]|0x20 == 'o' {
+			return true
+		}
+	}
+	return false
 }
 
 // addTypeCastsToPlaceholders appends ::PGTYPE to $n placeholders based on arg types when not already cast
@@ -507,10 +510,22 @@ func (qb *QueryBuilder) find(ctx context.Context, dest any, limit int) (int, err
 	return len(rows), nil
 }
 
-// find is a query whose rows go to dest
+// read runs the query and calls scan for at most limit rows (0: all). It returns their number.
+func (qb *QueryBuilder) read(ctx context.Context, limit int, scan func(pgx.Rows) error) (int, error) {
+	if qb.err != nil {
+		return 0, qb.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	query, args := qb.buildSelect()
+	return qb.statement(query, args).rows(ctx, qb.exec.Query, limit, scan)
+}
+
+// find is a query and what to do with each of its rows
 type find struct {
 	qb   *QueryBuilder
-	dest any
+	scan func(pgx.Rows) error
 }
 
 // findTogether runs queries of the same executor in one round trip, or one by one when the executor
@@ -529,18 +544,14 @@ func findTogether(ctx context.Context, finds ...find) error {
 	sender, ok := target(finds[0].qb.exec, readOnly).(batchSender)
 	if !ok {
 		for _, f := range finds {
-			if err := f.qb.Find(ctx, f.dest); err != nil {
+			if _, err := f.qb.read(ctx, 0, f.scan); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	return sendBatch(ctx, sender, statements, func(i int, results pgx.BatchResults) error {
-		appendRow, err := rowAppender(finds[i].dest)
-		if err != nil {
-			return err
-		}
-		_, err = statements[i].rows(ctx, queryOf(results), 0, appendRow)
+		_, err := statements[i].rows(ctx, queryOf(results), 0, finds[i].scan)
 		return err
 	})
 }
@@ -556,7 +567,7 @@ func (qb *QueryBuilder) cachedRows(ctx context.Context) ([]map[string]any, bool)
 
 // fetch runs a statement that returns rows and appends at most limit of them (0: all) to dest
 func (qb *QueryBuilder) fetch(ctx context.Context, query string, args []any, dest any, limit int) (int, error) {
-	appendRow, err := rowAppender(dest)
+	appendRow, err := rowAppender(dest, qb.limit)
 	if err != nil {
 		return 0, err
 	}
@@ -828,8 +839,12 @@ func (qb *QueryBuilder) InsertStruct(ctx context.Context, entity any) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	row := insertFields(v, true)
-	return qb.Insert(row.columns...).Values(row.args...).ExecInsert(ctx, nil)
+	columns := insertColumnsOf(v, true)
+	names := make([]string, len(columns.written))
+	for i, f := range columns.written {
+		names[i] = f.Column
+	}
+	return qb.Insert(names...).Values(columns.args(v)...).ExecInsert(ctx, nil)
 }
 
 // structValue returns the struct that a model or a pointer to one holds
@@ -844,30 +859,78 @@ func structValue(entity any) (reflect.Value, error) {
 	return v, nil
 }
 
-// insertRow is what an INSERT of one struct writes, and what it leaves to the database
-type insertRow struct {
-	columns []string
-	args    []any
-	filled  []string // the columns that the database fills in
+// fieldValue returns what a field of a struct holds. Interface copies every value to the heap; the
+// runtime has the bools and small integers there already.
+func fieldValue(v reflect.Value, f *core.Field) any {
+	switch field := v.FieldByIndex(f.Index); field.Type() {
+	case reflect.TypeFor[bool]():
+		return field.Bool()
+	case reflect.TypeFor[int64]():
+		return field.Int()
+	default:
+		return field.Interface()
+	}
 }
 
-// insertFields sorts the fields of a struct into an insertRow. The database fills in zero values of
-// auto_increment fields, and those of default: fields unless keep names their column. A non-zero
-// auto_increment primary key is only written when withKey is set or keep names it.
-func insertFields(v reflect.Value, withKey bool, keep ...string) insertRow {
+// insertColumns are the fields of a struct that an INSERT writes, and those that it leaves to the
+// database to fill in
+type insertColumns struct{ written, filled []*core.Field }
+
+// insertColumnsOf sorts the fields of a struct. The database fills in zero values of auto_increment
+// fields, and those of default: fields unless keep names their column. A non-zero auto_increment
+// primary key is only written when withKey is set or keep names it.
+func insertColumnsOf(v reflect.Value, withKey bool, keep ...string) insertColumns {
 	fields := core.StructMapper(v.Type()).Fields
-	row := insertRow{columns: make([]string, 0, len(fields)), args: make([]any, 0, len(fields))}
-	for _, f := range fields {
-		fv := v.FieldByIndex(f.Index)
-		kept := slices.ContainsFunc(keep, func(k string) bool { return strings.EqualFold(k, f.Column) })
-		if f.HasDefault && fv.IsZero() && !kept || f.AutoIncrement && (fv.IsZero() || f.PrimaryKey && !withKey && !kept) {
-			row.filled = append(row.filled, f.Column)
-			continue
+	n := len(fields)
+	both := make([]*core.Field, 2*n)
+	columns := insertColumns{written: both[:0:n], filled: both[n:n]}
+	for i := range fields {
+		f := &fields[i]
+		if leftToDatabase(f, v, withKey, keep) {
+			columns.filled = append(columns.filled, f)
+		} else {
+			columns.written = append(columns.written, f)
 		}
-		row.columns = append(row.columns, f.Column)
-		row.args = append(row.args, fv.Interface())
 	}
-	return row
+	return columns
+}
+
+func leftToDatabase(f *core.Field, v reflect.Value, withKey bool, keep []string) bool {
+	if !f.HasDefault && !f.AutoIncrement {
+		return false
+	}
+	zero := v.FieldByIndex(f.Index).IsZero()
+	if f.AutoIncrement && zero {
+		return true
+	}
+	kept := slices.ContainsFunc(keep, func(column string) bool { return strings.EqualFold(column, f.Column) })
+	return !kept && (f.HasDefault && zero || f.AutoIncrement && f.PrimaryKey && !withKey)
+}
+
+// fit reports whether insertColumnsOf returns the same columns for another struct of the type
+func (c insertColumns) fit(v reflect.Value) bool {
+	for _, f := range c.written {
+		if leftToDatabase(f, v, false, nil) {
+			return false
+		}
+	}
+	for _, f := range c.filled {
+		if !leftToDatabase(f, v, false, nil) {
+			return false
+		}
+	}
+	return true
+}
+
+// args returns the values to write, one row after the other
+func (c insertColumns) args(rows ...reflect.Value) []any {
+	args := make([]any, 0, len(rows)*len(c.written))
+	for _, v := range rows {
+		for _, f := range c.written {
+			args = append(args, fieldValue(v, f))
+		}
+	}
+	return args
 }
 
 // UpdateStructByPK updates a row by its primary key using `db` tags
@@ -880,18 +943,18 @@ func (qb *QueryBuilder) UpdateStructByPK(ctx context.Context, entity any, pkColu
 	args := []any{}
 	var id any
 	for _, f := range core.StructMapper(v.Type()).Fields {
-		value := v.FieldByIndex(f.Index).Interface()
+		value := fieldValue(v, &f)
 		if strings.EqualFold(f.Column, pkColumn) {
 			id = value
 			continue
 		}
-		sets = append(sets, quoteQualified(f.Column)+" = ?")
+		sets = append(sets, f.Quoted+" = ?")
 		args = append(args, value)
 	}
 	if id == nil {
 		return 0, &ORMError{Code: ErrCodeValidation, Message: "missing primary key value"}
 	}
-	return qb.Set(strings.Join(sets, ", "), args...).Where(quoteQualified(pkColumn)+" = ?", id).ExecUpdate(ctx, nil)
+	return qb.Set(strings.Join(sets, ", "), args...).Where(sqlutil.QuoteQualified(pkColumn)+" = ?", id).ExecUpdate(ctx, nil)
 }
 
 // buildKeysetPredicate compares the After and Before columns in the direction they are ordered by
@@ -907,7 +970,7 @@ func (qb *QueryBuilder) buildKeysetPredicate(argBase int) (string, []any) {
 			op = desc
 		}
 		args = append(args, value)
-		parts = append(parts, quoteQualified(column)+op+strconv.Itoa(argBase+len(args)))
+		parts = append(parts, sqlutil.QuoteQualified(column)+op+strconv.Itoa(argBase+len(args)))
 	}
 	add(qb.afterColumn, " > $", " < $", qb.afterValue)
 	add(qb.beforeColumn, " < $", " > $", qb.beforeValue)

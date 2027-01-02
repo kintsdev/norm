@@ -1,11 +1,14 @@
 package e2e
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	kintsnorm "github.com/kintsdev/norm"
 )
 
@@ -350,5 +353,69 @@ func TestInsertStructLeavesTheKeyToTheDatabase(t *testing.T) {
 	}
 	if n := queryOne[int64](t, kn, "SELECT count(*) FROM tenant_docs WHERE tenant_id = 7 AND id > 0"); n != 2 {
 		t.Errorf("%d rows, want 2", n)
+	}
+}
+
+// shout is a text that changes when it is read
+type shout string
+
+func (s *shout) Scan(value any) error {
+	*s = shout(strings.ToUpper(fmt.Sprint(value)))
+	return nil
+}
+
+// whisper is the same for pgx
+type whisper string
+
+func (w *whisper) ScanText(value pgtype.Text) error {
+	*w = whisper(strings.ToLower(value.String))
+	return nil
+}
+
+func TestTextsOfManyRows(t *testing.T) {
+	type label string
+	type note struct {
+		ID      int64   `db:"id"`
+		Plain   string  `db:"plain"`
+		Limited label   `db:"limited"`
+		Padded  string  `db:"padded"`
+		Missing string  `db:"missing"`
+		Pointer *string `db:"pointer"`
+		Shout   shout   `db:"shout"`
+		Whisper whisper `db:"whisper"`
+		Number  string  `db:"number"`
+	}
+	ctx := testCtx(t)
+	// the lengths go past what shares memory, and every third row has no text in some columns
+	const source = `(SELECT i AS id, repeat('ş'||i, i % 90) AS plain, left('l'||i, i % 5)::varchar(9) AS limited,
+		i::text::char(6) AS padded, CASE WHEN i % 3 > 0 THEN 'm'||i END AS missing, CASE WHEN i % 3 > 0 THEN 'p'||i END AS pointer,
+		'Shout'||i AS shout, 'Whisper'||i AS whisper, i AS number FROM generate_series(1, 400) i) AS notes`
+	want := func(i int) note {
+		n := note{
+			ID: int64(i), Plain: strings.Repeat(fmt.Sprint("ş", i), i%90), Limited: label(fmt.Sprint("l", i)), Padded: fmt.Sprintf("%-6d", i),
+			Shout: shout(fmt.Sprint("SHOUT", i)), Whisper: whisper(fmt.Sprint("whisper", i)), Number: fmt.Sprint(i),
+		}
+		n.Limited = n.Limited[:min(i%5, len(n.Limited))]
+		if i%3 > 0 {
+			n.Missing, n.Pointer = fmt.Sprint("m", i), new(fmt.Sprint("p", i))
+		}
+		return n
+	}
+	for name, limit := range map[string]int{"all": 0, "exact limit": 400, "high limit": 100000} {
+		t.Run(name, func(t *testing.T) {
+			qb := kn.Query().Table(source).OrderBy("id")
+			if limit > 0 {
+				qb = qb.Limit(limit)
+			}
+			var notes []note
+			if err := qb.Find(ctx, &notes); err != nil || len(notes) != 400 {
+				t.Fatalf("%d notes, err %v", len(notes), err)
+			}
+			for i, got := range notes {
+				if want := want(i + 1); !reflect.DeepEqual(got, want) {
+					t.Fatalf("row %d:\n got %+v\nwant %+v", i+1, got, want)
+				}
+			}
+		})
 	}
 }

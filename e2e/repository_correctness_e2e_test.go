@@ -3,6 +3,8 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -326,4 +328,36 @@ func TestCompositeKeySelectsOneRow(t *testing.T) {
 	}
 	wantNames(t, state(), "1 one")
 	wantCode(t, repo.Delete(ctx, id), kintsnorm.ErrCodeNotFound)
+}
+
+type ticket struct {
+	ID   int64   `db:"id" norm:"primary_key,auto_increment"`
+	Code string  `db:"code" norm:"default:next"`
+	Note string  `db:"note" norm:"default:NULL"`
+	Seat *string `db:"seat" norm:"default:none"`
+}
+
+func TestCreateBatchReadsTheTextsOfEveryRow(t *testing.T) {
+	db := connect(t, freshDatabase(t))
+	mustExec(t, db, "CREATE SEQUENCE codes", `CREATE TABLE tickets (id bigserial PRIMARY KEY,
+		code text DEFAULT 'code-' || nextval('codes'), note text, seat text DEFAULT 'none')`)
+	tickets := make([]*ticket, 300)
+	for i := range tickets {
+		tickets[i] = &ticket{}
+		if i >= 200 { // a statement with other columns
+			tickets[i].Note = fmt.Sprint("note ", i)
+		}
+	}
+	if err := kintsnorm.NewRepository[ticket](db).CreateBatch(testCtx(t), tickets); err != nil {
+		t.Fatal(err)
+	}
+	for i, got := range tickets {
+		want := &ticket{ID: int64(i + 1), Code: fmt.Sprint("code-", i+1), Seat: new("none")}
+		if i >= 200 {
+			want.Note = fmt.Sprint("note ", i)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ticket %d: got %+v, want %+v", i, got, want)
+		}
+	}
 }

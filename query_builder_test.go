@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	sqlutil "github.com/kintsdev/norm/internal/sqlutil"
 )
 
 // fake executer to avoid DB
@@ -84,7 +85,7 @@ func TestQuoteIdentifierAndQualified(t *testing.T) {
 	if QuoteIdentifier(`a"b`) != `"a""b"` {
 		t.Fatalf("quote")
 	}
-	if quoteQualified("public.users") != `"public"."users"` {
+	if sqlutil.QuoteQualified("public.users") != `"public"."users"` {
 		t.Fatalf("qualified")
 	}
 }

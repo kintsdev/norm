@@ -113,14 +113,12 @@ func BenchmarkConditionDSLCompose10(b *testing.B) {
 	}
 }
 
-// BenchmarkRepoExtractValuesByColumns measures reflection-based value extraction by column list.
-func BenchmarkRepoExtractValuesByColumns(b *testing.B) {
-	r := &repo[benchUser]{}
-	cols := []string{"id", "email", "username", "password", "is_active", "created_at", "updated_at", "version"}
-	u := &benchUser{ID: 1, Email: "e", Username: "u", Password: "p", IsActive: true, CreatedAt: 1, UpdatedAt: 2, Version: 3}
+// BenchmarkInsertColumns measures sorting the fields of a struct and reading their values for an INSERT.
+func BenchmarkInsertColumns(b *testing.B) {
+	v := reflect.ValueOf(&benchUser{Email: "e", Username: "u", Password: "p", IsActive: true, CreatedAt: 1, UpdatedAt: 2, Version: 3}).Elem()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, _ = r.extractValuesByColumns(u, cols)
+	for b.Loop() {
+		_ = insertColumnsOf(v, false).args(v)
 	}
 }
 

@@ -15,8 +15,9 @@ import (
 )
 
 // rowAppender checks dest and returns the function that appends the current row to it. Call it
-// before running a statement, so that one with an unusable dest has no effect.
-func rowAppender(dest any) (func(pgx.Rows) error, error) {
+// before running a statement, so that one with an unusable dest has no effect. limit is the one of the
+// statement, or 0.
+func rowAppender(dest any, limit int) (func(pgx.Rows) error, error) {
 	if maps, ok := dest.(*[]map[string]any); ok && maps != nil {
 		return func(rows pgx.Rows) error {
 			values, err := rows.Values()
@@ -54,7 +55,9 @@ func rowAppender(dest any) (func(pgx.Rows) error, error) {
 			return err
 		}
 		n := slice.Len()
-		slice.Grow(1)
+		if n == slice.Cap() {
+			slice.Grow(roomFor(n, limit))
+		}
 		slice.SetLen(n + 1)
 		if pointers {
 			item := reflect.New(structType)
@@ -67,36 +70,102 @@ func rowAppender(dest any) (func(pgx.Rows) error, error) {
 	}, nil
 }
 
+// roomFor returns how many more rows to make room for after n of them. A statement often returns as
+// many as its limit allows. A high limit says little at first, but more with every row.
+func roomFor(n, limit int) int {
+	if limit > n {
+		return min(limit-n, 100+9*n)
+	}
+	return max(4, n)
+}
+
 func invalidDest(dest any) error {
 	return &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("dest must be a non-nil pointer to a slice of structs or maps, not %T", dest)}
 }
 
-// structScanner scans rows into the fields of one struct that have a column in the result
+// structScanner scans rows into the fields of a struct that have a column in the result
 type structScanner struct {
 	row     reflect.Value
-	targets []scanTarget
+	targets []scanTarget // one per column, for the struct in row
 	dests   []any
+	texts   strings.Builder // the current block of short texts
 }
 
+// Short texts share blocks of memory, instead of one allocation for each of them. A program that keeps
+// one of the texts keeps its whole block, so blocks are small and long texts are not in them.
+const (
+	maxSharedText = 128
+	minTextBlock  = 256
+	maxTextBlock  = 1024
+)
+
 func (s *structScanner) scan(rows pgx.Rows) error {
-	if s.targets == nil {
+	first := s.targets == nil
+	if first {
 		s.targets = scanTargets(s.row, rows.FieldDescriptions())
 		s.dests = make([]any, len(s.targets))
 	}
-	for i, raw := range rows.RawValues() {
-		s.dests[i] = s.targets[i].dest
-		if raw == nil && !s.targets[i].takesNull {
+	values := rows.RawValues()
+	sharing, size := false, 0
+	for i, raw := range values {
+		target := &s.targets[i]
+		s.dests[i] = target.dest
+		switch {
+		case raw == nil && !target.takesNull:
 			s.dests[i] = nil
+		case target.kind == plainText && !first && len(raw) <= maxSharedText: // pgx needs the first row to plan
+			s.dests[i] = nil
+			sharing = true
+			size += len(raw)
 		}
 	}
-	return rows.Scan(s.dests...)
+	if err := rows.Scan(s.dests...); err != nil || !sharing {
+		return err
+	}
+	s.shareTexts(values, size)
+	return nil
+}
+
+// shareTexts sets the texts that scan left out, which have size bytes
+func (s *structScanner) shareTexts(values [][]byte, size int) {
+	if block := s.texts.Cap(); block-s.texts.Len() < size {
+		s.texts.Reset() // starts a new block, the texts in the old one stay
+		s.texts.Grow(max(size, minTextBlock, min(2*block, maxTextBlock)))
+	}
+	for i, raw := range values {
+		if s.dests[i] == nil && s.targets[i].kind == plainText {
+			start := s.texts.Len()
+			s.texts.Write(raw)
+			*s.targets[i].text = s.texts.String()[start:]
+		}
+	}
+}
+
+// into makes the scanner fill another struct of the same type
+func (s *structScanner) into(row reflect.Value) {
+	s.row = row
+	for i := range s.targets {
+		s.targets[i].point(row)
+	}
 }
 
 // scanTarget is where the values of one result column go
 type scanTarget struct {
-	dest      any  // nil when the struct has no field for the column
-	takesNull bool // false: NULL leaves the field at its zero value
+	index     []int // of the field, nil when the struct has none for the column
+	dest      any   // a pointer to the field, or a scanner that sets it
+	takesNull bool  // false: NULL leaves the field at its zero value
+	kind      textKind
+	text      *string // the field of a plainText
 }
+
+// textKind says how a column gets into a field of kind string
+type textKind int
+
+const (
+	notText     textKind = iota // it does not, or pgx knows how
+	plainText                   // the bytes of the value are the text
+	convertText                 // pgx needs a textScanner
+)
 
 func scanTargets(row reflect.Value, columns []pgconn.FieldDescription) []scanTarget {
 	fields := core.StructMapper(row.Type()).FieldsByColumn
@@ -107,14 +176,39 @@ func scanTargets(row reflect.Value, columns []pgconn.FieldDescription) []scanTar
 			continue
 		}
 		field := row.FieldByIndex(f.Index)
-		targets[i] = scanTarget{dest: field.Addr().Interface(), takesNull: field.Kind() == reflect.Pointer}
-		_, scans := targets[i].dest.(sql.Scanner)
-		if !scans && core.Deref(field.Type()).Kind() == reflect.String && slices.Contains(textOnRequest, column.DataTypeOID) {
-			targets[i].dest = &textScanner{field: field}
+		targets[i] = scanTarget{index: f.Index, takesNull: field.Kind() == reflect.Pointer}
+		dest := field.Addr().Interface()
+		if _, scans := dest.(sql.Scanner); !scans && core.Deref(field.Type()).Kind() == reflect.String {
+			_, scansText := dest.(pgtype.TextScanner)
+			_, scansBytes := dest.(pgtype.BytesScanner)
+			switch {
+			case slices.Contains(textOnRequest, column.DataTypeOID):
+				targets[i].kind = convertText
+			case slices.Contains(plainTexts, column.DataTypeOID) && !targets[i].takesNull && !scansText && !scansBytes:
+				targets[i].kind = plainText
+			}
 		}
+		targets[i].point(row)
 	}
 	return targets
 }
+
+// point makes the target a field of row
+func (t *scanTarget) point(row reflect.Value) {
+	if t.index == nil {
+		return
+	}
+	field := row.FieldByIndex(t.index)
+	switch t.dest = field.Addr().Interface(); t.kind {
+	case convertText:
+		t.dest = &textScanner{field: field}
+	case plainText:
+		t.text = field.Addr().Convert(reflect.TypeFor[*string]()).Interface().(*string)
+	}
+}
+
+// plainTexts lists the types whose values pgx copies to a string field as they are
+var plainTexts = []uint32{pgtype.TextOID, pgtype.VarcharOID, pgtype.BPCharOID}
 
 // textOnRequest lists the types that pgx does not turn into text by itself for a string field
 var textOnRequest = []uint32{

@@ -1,8 +1,14 @@
 package norm
 
 import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type repoUser struct {
@@ -18,14 +24,33 @@ func TestRepo_TableName(t *testing.T) {
 	}
 }
 
-func TestRepo_ExtractValuesByColumns(t *testing.T) {
-	r := &repo[repoUser]{}
-	u := &repoUser{ID: 1, Email: "a"}
-	vals, err := r.extractValuesByColumns(u, []string{"id", "email"})
-	if err != nil || len(vals) != 2 || vals[0].(int64) != 1 || vals[1].(string) != "a" {
-		t.Fatalf("vals=%v err=%v", vals, err)
+// copyExec keeps the rows of a COPY
+type copyExec struct {
+	fakeExec
+	rows [][]any
+}
+
+func (c *copyExec) CopyFrom(_ context.Context, _ pgx.Identifier, _ []string, src pgx.CopyFromSource) (int64, error) {
+	for src.Next() {
+		values, err := src.Values()
+		if err != nil {
+			return 0, err
+		}
+		c.rows = append(c.rows, slices.Clone(values))
 	}
-	if _, err := r.extractValuesByColumns(u, []string{"unknown"}); err == nil {
-		t.Fatalf("expected error for unknown column")
+	return int64(len(c.rows)), src.Err()
+}
+
+func TestRepo_CreateCopyFromValues(t *testing.T) {
+	ex := &copyExec{}
+	r := NewRepositoryWithExecutor[repoUser](&KintsNorm{}, ex)
+	users := []*repoUser{{ID: 1, Email: "a"}, {ID: 2, Email: "b"}}
+	n, err := r.CreateCopyFrom(t.Context(), users, "email", "ID")
+	if want := [][]any{{"a", int64(1)}, {"b", int64(2)}}; err != nil || n != 2 || !reflect.DeepEqual(ex.rows, want) {
+		t.Errorf("%d rows %v, err %v, want %v", n, ex.rows, err, want)
+	}
+	var oe *ORMError
+	if _, err := r.CreateCopyFrom(t.Context(), users, "unknown"); !errors.As(err, &oe) || oe.Code != ErrCodeInvalidColumn {
+		t.Errorf("unknown column: %v", err)
 	}
 }
