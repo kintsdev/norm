@@ -32,6 +32,8 @@ db, err := norm.New(cfg)
 
 Values may contain spaces and quotes. A field that is left empty falls back to what pgx uses by default, for example `PGPASSWORD` for an empty `Password`. `ConnectTimeout` is rounded up to whole seconds.
 
+An empty `SSLMode` means `disable`: the connection is not encrypted. Set `verify-full`, or at least `require`, when the database is not on the same machine.
+
 Alternatively:
 
 ```go

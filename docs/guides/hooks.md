@@ -26,4 +26,6 @@ func (u *User) AfterUpdate(ctx context.Context) error {
 }
 ```
 
+In `AfterCreate` and `AfterUpsert` the entity already has the ID and the default values that the database chose.
+
 `CreateBatch` runs every `BeforeCreate` hook before the first insert and every `AfterCreate` hook after the last one, before the commit.

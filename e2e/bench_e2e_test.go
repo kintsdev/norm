@@ -121,23 +121,27 @@ func BenchmarkE2E_CopyFrom(b *testing.B) {
 	}
 }
 
-// BenchmarkE2E_CreateBatch measures inserting 100 entities with one CreateBatch call.
+// BenchmarkE2E_CreateBatch measures inserting many entities with one CreateBatch call.
 func BenchmarkE2E_CreateBatch(b *testing.B) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	_, _ = kn.Pool().Exec(ctx, "TRUNCATE users RESTART IDENTITY CASCADE")
 	repo := kintsnorm.NewRepository[User](kn)
-	b.ReportAllocs()
 	n := 0
-	for b.Loop() {
-		batch := make([]*User, 100)
-		for i := range batch {
-			batch[i] = &User{Email: fmt.Sprintf("cb%08d@example.com", n), Username: fmt.Sprintf("cb%08d", n), Password: "pw"}
-			n++
-		}
-		if err := repo.CreateBatch(ctx, batch); err != nil {
-			b.Fatal(err)
-		}
+	for _, size := range []int{10, 100, 500} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				batch := make([]*User, size)
+				for i := range batch {
+					batch[i] = &User{Email: fmt.Sprintf("cb%08d@example.com", n), Username: fmt.Sprintf("cb%08d", n), Password: "pw"}
+					n++
+				}
+				if err := repo.CreateBatch(ctx, batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

@@ -14,6 +14,10 @@ type Metrics interface {
 db, _ := norm.New(cfg, norm.WithMetrics(MyMetrics{}))
 ```
 
+- `QueryDuration` is called for every statement, whichever method runs it.
+- `ErrorCount` is called for every statement that fails, with one of `connection`, `duplicate`, `constraint`, `transaction`, `validation`, `invalid_column`, `invalid_function`, `invalid_cast`, `string_too_long` and `other`.
+- `ConnectionCount` is deprecated and never called. Read `db.Pool().Stat()` instead.
+
 Example adapter (`ExpvarMetrics`) exposes counters under `/debug/vars` when the expvar handler is mounted.
 
 

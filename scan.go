@@ -47,21 +47,10 @@ func rowAppender(dest any) (func(pgx.Rows) error, error) {
 
 	// every row is scanned into the same struct and then copied
 	row := reflect.New(structType).Elem()
-	var targets []scanTarget
-	var dests []any
+	scanner := structScanner{row: row}
 	return func(rows pgx.Rows) error {
-		if targets == nil {
-			targets = scanTargets(row, rows.FieldDescriptions())
-			dests = make([]any, len(targets))
-		}
 		row.SetZero()
-		for i, raw := range rows.RawValues() {
-			dests[i] = targets[i].dest
-			if raw == nil && !targets[i].takesNull {
-				dests[i] = nil
-			}
-		}
-		if err := rows.Scan(dests...); err != nil {
+		if err := scanner.scan(rows); err != nil {
 			return err
 		}
 		n := slice.Len()
@@ -80,6 +69,27 @@ func rowAppender(dest any) (func(pgx.Rows) error, error) {
 
 func invalidDest(dest any) error {
 	return &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("dest must be a non-nil pointer to a slice of structs or maps, not %T", dest)}
+}
+
+// structScanner scans rows into the fields of one struct that have a column in the result
+type structScanner struct {
+	row     reflect.Value
+	targets []scanTarget
+	dests   []any
+}
+
+func (s *structScanner) scan(rows pgx.Rows) error {
+	if s.targets == nil {
+		s.targets = scanTargets(s.row, rows.FieldDescriptions())
+		s.dests = make([]any, len(s.targets))
+	}
+	for i, raw := range rows.RawValues() {
+		s.dests[i] = s.targets[i].dest
+		if raw == nil && !s.targets[i].takesNull {
+			s.dests[i] = nil
+		}
+	}
+	return rows.Scan(s.dests...)
 }
 
 // scanTarget is where the values of one result column go

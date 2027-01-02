@@ -14,7 +14,7 @@ func (u *User) BeforeCreate(ctx context.Context) error {
 }
 
 func (u *User) AfterCreate(ctx context.Context) error {
-  // emit event or warm cache
+  // emit event or warm cache; u.ID is set
   return nil
 }
 

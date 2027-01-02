@@ -2,11 +2,13 @@ package norm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	core "github.com/kintsdev/norm/internal/core"
@@ -105,14 +107,20 @@ func (r *repo[T]) query(conditions ...Condition) (*QueryBuilder, error) {
 	return qb, nil
 }
 
-// write runs a statement and audits its outcome
-func (r *repo[T]) write(ctx context.Context, action AuditAction, id, entity any, query string, args ...any) (int64, error) {
-	tag, err := r.exec.Exec(ctx, query, args...)
-	err = wrapPgError(err, query, args)
-	r.audit(ctx, action, id, entity, query, err)
-	return tag.RowsAffected(), err
+// run executes a statement that returns no rows
+func (r *repo[T]) run(ctx context.Context, query string, args []any) (int64, error) {
+	return statement{kn: r.kn, query: query, args: args}.exec(ctx, r.exec)
 }
 
+// write runs a statement and audits its outcome
+func (r *repo[T]) write(ctx context.Context, action AuditAction, id, entity any, query string, args ...any) (int64, error) {
+	n, err := r.run(ctx, query, args)
+	r.audit(ctx, action, id, entity, query, err)
+	return n, err
+}
+
+// Create inserts an entity and sets the fields that the database filled in: an auto_increment key,
+// and default: fields that were zero.
 func (r *repo[T]) Create(ctx context.Context, entity *T) error {
 	v, err := structValue(entity)
 	if err != nil {
@@ -124,12 +132,10 @@ func (r *repo[T]) Create(ctx context.Context, entity *T) error {
 			return err
 		}
 	}
-	query, args := r.insertSQL(v)
-	err = r.retry(ctx, func() error {
-		_, err := r.exec.Exec(ctx, query, args...)
-		return wrapPgError(err, query, args)
-	})
-	r.audit(ctx, AuditActionCreate, nil, entity, query, err)
+	row := insertFields(v, false)
+	insert := r.insertSQL("", row)
+	err = r.retry(ctx, func() error { return r.insert(ctx, insert, v, row) })
+	r.audit(ctx, AuditActionCreate, entityID(v, err), entity, insert.query, err)
 	if err != nil {
 		return err
 	}
@@ -143,35 +149,74 @@ func (r *repo[T]) Create(ctx context.Context, entity *T) error {
 // retry repeats fn on transient errors. In a transaction it runs fn once: after an error Postgres
 // refuses every further statement, so a second attempt would only hide the first error.
 func (r *repo[T]) retry(ctx context.Context, fn func() error) error {
-	if _, inTx := writeTarget(r.exec).(pgx.Tx); inTx {
+	if _, inTx := target(r.exec, false).(pgx.Tx); inTx {
 		return fn()
 	}
 	return r.kn.withRetry(ctx, fn)
 }
 
-// insertSQL builds the INSERT of one entity; see insertFields for keep
-func (r *repo[T]) insertSQL(v reflect.Value, keep ...string) (string, []any) {
-	cols, args := insertFields(v, false, keep...)
+// insertSQL builds the INSERT of rows that have the same columns. onConflict may hold more SQL.
+func (r *repo[T]) insertSQL(onConflict string, rows ...insertRow) statement {
+	columns, filled := rows[0].columns, rows[0].filled
+	args := make([]any, 0, len(rows)*len(columns))
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "INSERT INTO %s (%s) VALUES (", r.tableName(), strings.Join(quoteIdentifiers(cols), ", "))
-	for i := range cols {
-		if i > 0 {
-			sb.WriteString(", ")
+	sb.WriteString("INSERT INTO " + r.tableName())
+	if len(columns) == 0 {
+		sb.WriteString(" DEFAULT VALUES")
+	} else {
+		sb.WriteString(" (" + strings.Join(quoteIdentifiers(columns), ", ") + ") VALUES ")
+		n := 0
+		for i, row := range rows {
+			args = append(args, row.args...)
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			for c := range columns {
+				if n++; c == 0 {
+					sb.WriteByte('(')
+				} else {
+					sb.WriteString(", ")
+				}
+				sqlutil.WritePlaceholder(&sb, n)
+			}
+			sb.WriteByte(')')
 		}
-		sqlutil.WritePlaceholder(&sb, i+1)
 	}
-	sb.WriteByte(')')
-	return sb.String(), args
+	sb.WriteString(onConflict)
+	if len(filled) > 0 {
+		sb.WriteString(" RETURNING " + strings.Join(quoteIdentifiers(filled), ", "))
+	}
+	return statement{kn: r.kn, query: sb.String(), args: args}
 }
 
-// CreateBatch inserts all entities or none, in a transaction that is sent as one batch. On a
-// tx-bound repository that transaction is a savepoint. All BeforeCreate hooks run before the first
-// insert, all AfterCreate hooks after the last one.
+// insert runs the INSERT of one row and sets the fields of v that the database filled in
+func (r *repo[T]) insert(ctx context.Context, s statement, v reflect.Value, row insertRow) error {
+	if len(row.filled) == 0 {
+		_, err := s.exec(ctx, r.exec)
+		return err
+	}
+	scanner := structScanner{row: v}
+	_, err := s.rows(ctx, r.exec.Query, 1, scanner.scan)
+	return err
+}
+
+// entityID returns the key of an entity that was written without an error, for the audit log
+func entityID(v reflect.Value, err error) any {
+	keys := core.StructMapper(v.Type()).PrimaryKeys
+	if err != nil || len(keys) == 0 || v.FieldByIndex(keys[0].Index).IsZero() {
+		return nil
+	}
+	return v.FieldByIndex(keys[0].Index).Interface()
+}
+
+// CreateBatch inserts all entities or none and sets their fields like Create. It runs in a
+// transaction, which is a savepoint on a tx-bound repository. All BeforeCreate hooks run before the
+// first insert, all AfterCreate hooks after the last one.
 func (r *repo[T]) CreateBatch(ctx context.Context, entities []*T) error {
 	if len(entities) == 0 {
 		return nil
 	}
-	target, ok := writeTarget(r.exec).(txBeginner)
+	begin, ok := target(r.exec, false).(txBeginner)
 	if !ok {
 		// Fallback: sequential creates when the executor cannot open a transaction
 		for _, e := range entities {
@@ -196,26 +241,62 @@ func (r *repo[T]) CreateBatch(ctx context.Context, entities []*T) error {
 			}
 		}
 	}
-	batch := &pgx.Batch{}
-	for _, v := range values {
-		query, args := r.insertSQL(v)
-		batch.Queue(query, args...)
-	}
-	err := r.sendBatch(ctx, target, batch, entities)
-	for i, e := range entities {
-		r.audit(ctx, AuditActionCreate, nil, e, batch.QueuedQueries[i].SQL, err)
+	inserts := r.batchInserts(values)
+	err := r.sendInserts(ctx, begin, inserts, entities)
+	for _, insert := range inserts {
+		for i := insert.from; i < insert.to; i++ {
+			r.audit(ctx, AuditActionCreate, entityID(values[i], err), entities[i], insert.query, err)
+		}
 	}
 	return err
 }
 
-// sendBatch runs the inserts of a batch and the AfterCreate hooks in a transaction
-func (r *repo[T]) sendBatch(ctx context.Context, target txBeginner, batch *pgx.Batch, entities []*T) error {
-	tx, err := target.Begin(ctx)
+// batchInsert is the INSERT of the entities from..to-1
+type batchInsert struct {
+	statement
+	from, to int
+	values   []reflect.Value
+	filled   []string
+}
+
+// batchInserts writes as many neighbours with the same columns as possible in one statement. The
+// number of rows is a power of two, so that batches of any length share few prepared statements.
+func (r *repo[T]) batchInserts(values []reflect.Value) []batchInsert {
+	const maxRows, maxArgs = 128, 65535
+	rows := make([]insertRow, len(values))
+	for i, v := range values {
+		rows[i] = insertFields(v, false)
+	}
+	var inserts []batchInsert
+	for from, same := 0, 0; from < len(rows); {
+		columns := rows[from].columns
+		for same = max(same, from+1); same < len(rows) && slices.Equal(rows[same].columns, columns); same++ {
+		}
+		size := 1 // DEFAULT VALUES is always a single row
+		for len(columns) > 0 && size*2 <= min(maxRows, same-from, maxArgs/len(columns)) {
+			size *= 2
+		}
+		to := from + size
+		inserts = append(inserts, batchInsert{
+			statement: r.insertSQL("", rows[from:to]...), from: from, to: to, values: values[from:to], filled: rows[from].filled,
+		})
+		from = to
+	}
+	return inserts
+}
+
+// sendInserts runs the inserts of a batch and the AfterCreate hooks in a transaction
+func (r *repo[T]) sendInserts(ctx context.Context, begin txBeginner, inserts []batchInsert, entities []*T) error {
+	tx, err := begin.Begin(ctx)
 	if err != nil {
 		return wrapPgError(err, "BEGIN", nil)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // does nothing after the commit
-	if err := r.runBatch(ctx, tx, batch); err != nil {
+	statements := make([]statement, len(inserts))
+	for i, insert := range inserts {
+		statements[i] = insert.statement
+	}
+	if err := sendBatch(ctx, tx, statements, func(i int, results pgx.BatchResults) error { return inserts[i].read(ctx, results) }); err != nil {
 		return err
 	}
 	for _, e := range entities {
@@ -228,21 +309,27 @@ func (r *repo[T]) sendBatch(ctx context.Context, target txBeginner, batch *pgx.B
 	return wrapPgError(tx.Commit(ctx), "COMMIT", nil)
 }
 
-func (r *repo[T]) runBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch) (err error) {
-	if r.kn != nil && r.kn.breaker != nil {
-		if err := r.kn.breaker.before(); err != nil {
-			return wrapPgError(err, "", nil)
+// read takes the result of an insert and sets what the database filled in. Postgres returns the rows
+// in the order of VALUES. If a trigger or rule left some out, none can be assigned for sure, and the
+// fields stay zero.
+func (b batchInsert) read(ctx context.Context, results pgx.BatchResults) error {
+	next := 0
+	n, err := b.rows(ctx, queryOf(results), 0, func(rows pgx.Rows) error {
+		if next == len(b.values) {
+			return errors.New("insert returned more rows than it was given")
 		}
-		defer func() { r.kn.breaker.done(err) }()
-	}
-	results := tx.SendBatch(ctx, batch)
-	defer results.Close() //nolint:errcheck // Exec below reports every error
-	for _, q := range batch.QueuedQueries {
-		if _, err := results.Exec(); err != nil {
-			return wrapPgError(err, q.SQL, q.Arguments)
+		scanner := structScanner{row: b.values[next]}
+		next++
+		return scanner.scan(rows)
+	})
+	if err == nil && n < len(b.values) && len(b.filled) > 0 {
+		for _, v := range b.values {
+			for _, column := range b.filled {
+				v.FieldByIndex(core.StructMapper(v.Type()).FieldsByColumn[strings.ToLower(column)].Index).SetZero()
+			}
 		}
 	}
-	return nil
+	return err
 }
 
 // idColumn returns the quoted column that methods taking an id compare with: the primary key, or id
@@ -308,9 +395,8 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 		where = append(where, bind(m.FieldsByColumn[strings.ToLower(m.VersionColumn)]))
 	}
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", r.tableName(), strings.Join(sets, ", "), strings.Join(where, " AND "))
-	tag, err := r.exec.Exec(ctx, query, args...)
-	err = wrapPgError(err, query, args)
-	if err == nil && m.VersionColumn != "" && tag.RowsAffected() == 0 {
+	affected, err := r.run(ctx, query, args)
+	if err == nil && m.VersionColumn != "" && affected == 0 {
 		err = &ORMError{Code: ErrCodeTransaction, Message: "optimistic lock conflict"}
 	}
 	r.audit(ctx, AuditActionUpdate, id, entity, query, err)
@@ -467,11 +553,15 @@ func (r *repo[T]) fetch(ctx context.Context, qb *QueryBuilder) ([]*T, error) {
 	if err := qb.Find(ctx, &rows); err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	out := make([]*T, len(rows))
-	for i := range rows {
-		out[i] = &rows[i]
+	return pointers(rows), nil
+}
+
+func pointers[T any](values []T) []*T {
+	out := make([]*T, len(values))
+	for i := range values {
+		out[i] = &values[i]
 	}
-	return out, nil
+	return out
 }
 
 func (r *repo[T]) FindOne(ctx context.Context, conditions ...Condition) (*T, error) {
@@ -526,24 +616,29 @@ type Page[T any] struct {
 	Offset int
 }
 
-// FindPage returns a page of results and total count with the same filters
+// FindPage returns a page of results and total count with the same filters, in one round trip
 func (r *repo[T]) FindPage(ctx context.Context, page PageRequest, conditions ...Condition) (Page[T], error) {
-	total, err := r.Count(ctx, conditions...)
+	count, err := r.query(conditions...)
 	if err != nil {
 		return Page[T]{}, err
 	}
-	qb, err := r.query(conditions...)
+	items, err := r.query(conditions...)
 	if err != nil {
 		return Page[T]{}, err
 	}
-	items, err := r.fetch(ctx, qb.OrderBy(page.OrderBy).Limit(page.Limit).Offset(page.Offset))
-	if err != nil {
+	var total []struct{ Count int64 }
+	var rows []T
+	if err := findTogether(ctx,
+		find{count.Select("COUNT(*)"), &total},
+		find{items.OrderBy(page.OrderBy).Limit(page.Limit).Offset(page.Offset), &rows},
+	); err != nil {
 		return Page[T]{}, err
 	}
-	if items == nil {
-		items = []*T{} // an empty page is [] in JSON
+	result := Page[T]{Items: pointers(rows), Limit: page.Limit, Offset: page.Offset}
+	if len(total) > 0 {
+		result.Total = total[0].Count
 	}
-	return Page[T]{Items: items, Total: total, Limit: page.Limit, Offset: page.Offset}, nil
+	return result, nil
 }
 
 // CreateCopyFrom performs bulk insert using pgx CopyFrom for high-throughput writes.
@@ -560,13 +655,15 @@ func (r *repo[T]) CreateCopyFrom(ctx context.Context, entities []*T, columns ...
 		}
 		rows = append(rows, vals)
 	}
-	target, ok := writeTarget(r.exec).(copier)
+	copier, ok := target(r.exec, false).(copier)
 	if !ok {
 		return 0, &ORMError{Code: ErrCodeValidation, Message: "executor does not support COPY"}
 	}
 	table, _ := core.TableName(reflect.TypeFor[T]())
 	query := fmt.Sprintf("COPY %s (%s) FROM STDIN", r.tableName(), strings.Join(quoteIdentifiers(columns), ", "))
-	n, err := target.CopyFrom(ctx, pgx.Identifier{table}, columns, pgx.CopyFromRows(rows))
+	started := time.Now()
+	n, err := copier.CopyFrom(ctx, pgx.Identifier{table}, columns, pgx.CopyFromRows(rows))
+	statement{kn: r.kn, query: query}.observe(ctx, "exec", started, err)
 	err = wrapPgError(err, query, nil)
 	r.audit(ctx, AuditActionCreate, nil, nil, query, err)
 	return n, err
@@ -589,7 +686,9 @@ func (r *repo[T]) extractValuesByColumns(entity *T, columns []string) ([]any, er
 	return out, nil
 }
 
-// Upsert performs INSERT ... ON CONFLICT (...) DO UPDATE SET col = EXCLUDED.col for given columns
+// Upsert performs INSERT ... ON CONFLICT (...) DO UPDATE SET col = EXCLUDED.col for given columns. Like
+// Create it sets the fields that the insert left to the database, to those of the existing row on a
+// conflict.
 func (r *repo[T]) Upsert(ctx context.Context, entity *T, conflictCols []string, updateCols []string) error {
 	v, err := structValue(entity)
 	if err != nil {
@@ -606,9 +705,11 @@ func (r *repo[T]) Upsert(ctx context.Context, entity *T, conflictCols []string, 
 		setParts = append(setParts, fmt.Sprintf("%s = EXCLUDED.%s", quoted, quoted))
 	}
 	// columns the caller names are written even when zero; the rest fall back to their DB default
-	insert, args := r.insertSQL(v, slices.Concat(conflictCols, updateCols)...)
-	query := fmt.Sprintf("%s ON CONFLICT (%s) DO UPDATE SET %s", insert, strings.Join(quoteIdentifiers(conflictCols), ", "), strings.Join(setParts, ", "))
-	if _, err := r.write(ctx, AuditActionUpsert, nil, entity, query, args...); err != nil {
+	row := insertFields(v, false, slices.Concat(conflictCols, updateCols)...)
+	insert := r.insertSQL(fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(quoteIdentifiers(conflictCols), ", "), strings.Join(setParts, ", ")), row)
+	err = r.insert(ctx, insert, v, row)
+	r.audit(ctx, AuditActionUpsert, entityID(v, err), entity, insert.query, err)
+	if err != nil {
 		return err
 	}
 	// model hook: AfterUpsert

@@ -1,3 +1,6 @@
+//lint:file-ignore SA1019 the deprecated session functions must keep working
+
+//nolint:staticcheck // the same for golangci-lint
 package e2e
 
 import (

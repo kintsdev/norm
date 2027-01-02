@@ -65,7 +65,8 @@ func main() {
 
     // Repository
     repo := norm.NewRepository[User](kn)
-    _ = repo.Create(context.Background(), &User{Email: "u@example.com", Username: "u", Password: "x"})
+    u := &User{Email: "u@example.com", Username: "u", Password: "x"}
+    _ = repo.Create(context.Background(), u) // sets u.ID
 
     // Query builder
     var users []User
@@ -114,7 +115,7 @@ UserID int64 `db:"user_id" norm:"not_null,fk:users(id),on_delete:cascade,fk_name
 
 ### Migrations
 
-- Plan/preview: reads current schema via `information_schema`, builds a safe plan
+- Plan/preview: reads the current schema, builds a safe plan
 - Creates tables/columns, composite indexes/uniques, and foreign keys (with actions)
 - Rename-safe diffs: `ALTER TABLE ... RENAME COLUMN ...`
 - Type/nullability changes produce warnings and unsafe statements
@@ -171,7 +172,7 @@ Examples (Apple M3, Go 1.22, local PG):
   - `Build SELECT with JOINs`: ~1.1 µs/op
 
 - E2E (depends on DB latency)
-  - `FindPage` (COUNT + SELECT): ~0.3 ms/op
+  - `FindPage` (COUNT + SELECT in one round trip): ~0.3 ms/op
   - `Scan 100 rows`: ~0.25–0.30 ms/op
   - `CopyFrom(500 rows)`: ~0.08 ms/op
   - Single-row writes (Insert/Upsert/Tx): ~6–7 ms/op

@@ -7,6 +7,8 @@ page, _ := repo.FindPage(ctx, norm.PageRequest{Limit: 20, Offset: 40, OrderBy: "
 fmt.Println(page.Items, page.Total)
 ```
 
+`FindPage` sends the count and the page together, so it waits for the network once.
+
 Using builder:
 
 ```go

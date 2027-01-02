@@ -8,8 +8,10 @@ Generic CRUD with soft delete, pagination, upsert, and bulk insert via CopyFrom.
 type User struct { /* fields with db/norm tags */ }
 
 repo := norm.NewRepository[User](db)
-// Create
-_ = repo.Create(ctx, &User{Email: "u@example.com", Username: "u", Password: "pw"})
+// Create, which also sets the new ID
+created := &User{Email: "u@example.com", Username: "u", Password: "pw"}
+_ = repo.Create(ctx, created)
+fmt.Println(created.ID)
 // Batch
 _ = repo.CreateBatch(ctx, []*User{{Email: "a@x", Username: "a", Password: "pw"}})
 // Read
@@ -21,7 +23,7 @@ _ = repo.UpdatePartial(ctx, 1, map[string]any{"username": "u1"})
 // Count/Exists
 _, _ = repo.Count(ctx, norm.Eq("is_active", true))
 _, _ = repo.Exists(ctx, norm.Eq("email", "u@example.com"))
-// Pagination
+// Pagination: the page and the total count in one round trip
 page, _ := repo.FindPage(ctx, norm.PageRequest{Limit: 10, Offset: 0, OrderBy: "id ASC"})
 _ = page
 // Soft delete helpers
@@ -46,4 +48,12 @@ Methods that take an id compare it with the column tagged `primary_key`. With a 
 
 `CreateBatch` inserts all entities or none. It runs every `BeforeCreate` hook before the first insert and every `AfterCreate` hook after the last one, still inside its transaction.
 
-`Create` and `Upsert` leave zero-valued fields with a `default:` tag to the database. `Upsert` still writes such a field when you list its column in the conflict or update columns.
+`Create`, `CreateBatch` and `Upsert` leave the `auto_increment` key and zero-valued fields with a `default:` tag to the database. `Upsert` still writes such a field when you list its column in the conflict or update columns.
+
+They then set those fields on your entity, before the `After...` hook runs:
+
+- An `Upsert` that updates an existing row sets the ID and the values of that row.
+- After a rollback the entity keeps the values that it got.
+- `CreateBatch` leaves the fields zero if the database inserted fewer rows than it was given, for example because of a trigger.
+- The values come from `RETURNING`, which needs the `SELECT` privilege on these columns, and with row-level security a policy that lets you see the row. Without them, use `db.Query().Table("users").InsertStruct(ctx, &u)`, which returns nothing.
+- `CreateCopyFrom` is the fastest way to insert many rows, but cannot return values.

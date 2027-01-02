@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	core "github.com/kintsdev/norm/internal/core"
 	sqlutil "github.com/kintsdev/norm/internal/sqlutil"
@@ -505,6 +506,44 @@ func (qb *QueryBuilder) find(ctx context.Context, dest any, limit int) (int, err
 	return len(rows), nil
 }
 
+// find is a query whose rows go to dest
+type find struct {
+	qb   *QueryBuilder
+	dest any
+}
+
+// findTogether runs queries of the same executor in one round trip, or one by one when the executor
+// takes no batches
+func findTogether(ctx context.Context, finds ...find) error {
+	statements := make([]statement, len(finds))
+	readOnly := true
+	for i, f := range finds {
+		if f.qb.err != nil {
+			return f.qb.err
+		}
+		query, args := f.qb.buildSelect()
+		statements[i] = f.qb.statement(query, args)
+		readOnly = readOnly && sqlutil.IsReadOnly(query)
+	}
+	sender, ok := target(finds[0].qb.exec, readOnly).(batchSender)
+	if !ok {
+		for _, f := range finds {
+			if err := f.qb.Find(ctx, f.dest); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return sendBatch(ctx, sender, statements, func(i int, results pgx.BatchResults) error {
+		appendRow, err := rowAppender(finds[i].dest)
+		if err != nil {
+			return err
+		}
+		_, err = statements[i].rows(ctx, queryOf(results), 0, appendRow)
+		return err
+	})
+}
+
 func (qb *QueryBuilder) cachedRows(ctx context.Context) ([]map[string]any, bool) {
 	data, ok, err := qb.kn.cache.Get(ctx, qb.cacheKey)
 	if err != nil || !ok {
@@ -520,22 +559,11 @@ func (qb *QueryBuilder) fetch(ctx context.Context, query string, args []any, des
 	if err != nil {
 		return 0, err
 	}
-	started := time.Now()
-	n := 0
-	rows, err := qb.exec.Query(ctx, query, args...)
-	if err == nil {
-		for err == nil && (limit == 0 || n < limit) && rows.Next() {
-			if err = appendRow(rows); err == nil {
-				n++
-			}
-		}
-		rows.Close()
-		if err == nil {
-			err = rows.Err() // most errors of a statement only show up here
-		}
-	}
-	qb.observe(ctx, "query", query, args, started, err)
-	return n, wrapPgError(err, query, args)
+	return qb.statement(query, args).rows(ctx, qb.exec.Query, limit, appendRow)
+}
+
+func (qb *QueryBuilder) statement(query string, args []any) statement {
+	return statement{kn: qb.kn, query: query, args: args, debug: qb.forceDebug}
 }
 
 // run executes a statement that returns no rows and then drops the cache keys that it makes stale
@@ -543,14 +571,12 @@ func (qb *QueryBuilder) run(ctx context.Context, query string, args []any) (int6
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	started := time.Now()
-	tag, err := qb.exec.Exec(ctx, query, args...)
-	qb.observe(ctx, "exec", query, args, started, err)
+	n, err := qb.statement(query, args).exec(ctx, qb.exec)
 	if err != nil {
-		return 0, wrapPgError(err, query, args)
+		return 0, err
 	}
 	qb.invalidateKeys(ctx)
-	return tag.RowsAffected(), nil
+	return n, nil
 }
 
 // runReturning is run for statements with RETURNING
@@ -576,32 +602,6 @@ func (qb *QueryBuilder) invalidateKeys(ctx context.Context) {
 		return
 	}
 	qb.kn.invalidateCache(ctx, qb.invalidate)
-}
-
-// observe logs a finished statement and reports its duration. kind is "query" or "exec".
-func (qb *QueryBuilder) observe(ctx context.Context, kind, query string, args []any, started time.Time, err error) {
-	elapsed := time.Since(started)
-	kn := qb.kn
-	if kn.metrics != nil {
-		kn.metrics.QueryDuration(elapsed, query)
-	}
-	// logging governed by global mode or forced via Debug()
-	debug := qb.forceDebug || kn.logMode >= LogInfo
-	slow := kn.slowQueryThreshold > 0 && elapsed > kn.slowQueryThreshold
-	failed := err != nil && (qb.forceDebug || kn.logMode != LogSilent)
-	if kn.logger == nil || !debug && !slow && !failed {
-		return
-	}
-	fields := kn.makeLogFields(ctx, query, args)
-	if debug {
-		kn.logger.Debug(kind, fields...)
-	}
-	if slow {
-		kn.logger.Warn("slow_"+kind, slices.Concat(fields, []Field{{Key: "duration_ms", Value: elapsed.Milliseconds()}})...)
-	}
-	if failed {
-		kn.logger.Error(kind+"_error", slices.Concat(fields, []Field{{Key: "error", Value: err}})...)
-	}
 }
 
 // First applies LIMIT 1 and scans the first row into dest (pointer to struct or *[]map[string]any with length 1)
@@ -812,8 +812,8 @@ func (qb *QueryBuilder) InsertStruct(ctx context.Context, entity any) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	cols, row := insertFields(v, true)
-	return qb.Insert(cols...).Values(row...).ExecInsert(ctx, nil)
+	row := insertFields(v, true)
+	return qb.Insert(row.columns...).Values(row.args...).ExecInsert(ctx, nil)
 }
 
 // structValue returns the struct that a model or a pointer to one holds
@@ -828,25 +828,30 @@ func structValue(entity any) (reflect.Value, error) {
 	return v, nil
 }
 
-// insertFields returns the columns and values to insert for a struct. Zero values that the database
-// fills in are left out: those of auto_increment fields, and those of default: fields unless keep
-// names their column. An auto_increment primary key is only included when withKey is set.
-func insertFields(v reflect.Value, withKey bool, keep ...string) (cols []string, args []any) {
+// insertRow is what an INSERT of one struct writes, and what it leaves to the database
+type insertRow struct {
+	columns []string
+	args    []any
+	filled  []string // the columns that the database fills in
+}
+
+// insertFields sorts the fields of a struct into an insertRow. The database fills in zero values of
+// auto_increment fields, and those of default: fields unless keep names their column. A non-zero
+// auto_increment primary key is only written when withKey is set or keep names it.
+func insertFields(v reflect.Value, withKey bool, keep ...string) insertRow {
 	fields := core.StructMapper(v.Type()).Fields
-	cols = make([]string, 0, len(fields))
-	args = make([]any, 0, len(fields))
+	row := insertRow{columns: make([]string, 0, len(fields)), args: make([]any, 0, len(fields))}
 	for _, f := range fields {
 		fv := v.FieldByIndex(f.Index)
-		if f.AutoIncrement && (fv.IsZero() || f.PrimaryKey && !withKey) {
+		kept := slices.ContainsFunc(keep, func(k string) bool { return strings.EqualFold(k, f.Column) })
+		if f.HasDefault && fv.IsZero() && !kept || f.AutoIncrement && (fv.IsZero() || f.PrimaryKey && !withKey && !kept) {
+			row.filled = append(row.filled, f.Column)
 			continue
 		}
-		if f.HasDefault && fv.IsZero() && !slices.ContainsFunc(keep, func(k string) bool { return strings.EqualFold(k, f.Column) }) {
-			continue
-		}
-		cols = append(cols, f.Column)
-		args = append(args, fv.Interface())
+		row.columns = append(row.columns, f.Column)
+		row.args = append(row.args, fv.Interface())
 	}
-	return cols, args
+	return row
 }
 
 // UpdateStructByPK updates a row by its primary key using `db` tags

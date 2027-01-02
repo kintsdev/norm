@@ -11,4 +11,5 @@ count, err := repo.CreateCopyFrom(ctx,
 
 Notes:
 
+- The entities do not get the IDs of their rows. `CreateBatch` sets them, but is slower.
 - On a repository bound to a transaction (`tx.Exec()`), the rows are copied within that transaction.

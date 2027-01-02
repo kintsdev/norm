@@ -140,13 +140,16 @@ type copier interface {
 	CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, src pgx.CopyFromSource) (int64, error)
 }
 
-// writeTarget strips the breaker and routing wrappers and returns what writes run on: the bound
-// transaction or the primary pool
-func writeTarget(exec dbExecuter) dbExecuter {
+// target strips the breaker and routing wrappers and returns what statements run on: the bound
+// transaction or one of the pools
+func target(exec dbExecuter, readOnly bool) dbExecuter {
 	switch e := exec.(type) {
 	case breakerExecuter:
-		return writeTarget(e.exec)
+		return target(e.exec, readOnly)
 	case routingExecuter:
+		if readOnly {
+			return e.kn.ReadPool()
+		}
 		return e.kn.pool
 	default:
 		return exec

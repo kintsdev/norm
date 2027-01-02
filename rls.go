@@ -6,9 +6,11 @@ import (
 	"strings"
 )
 
-// SetSessionVar sets a PostgreSQL session variable (e.g., `SET app.current_user = 'user123'`).
-// Useful for Row-Level Security (RLS) policies that reference session variables.
-// The value is properly quoted to prevent injection.
+// SetSessionVar sets a PostgreSQL session variable (e.g., `SET app.current_user = 'user123'`) on one
+// connection of the pool. The value is properly quoted to prevent injection.
+//
+// Deprecated: it is random which queries run on that connection, and the variable stays set for
+// whoever uses it next. Use WithRLS, which sets variables for one transaction.
 func (kn *KintsNorm) SetSessionVar(ctx context.Context, key, value string) error {
 	query := fmt.Sprintf("SET %s = %s", quoteSessionKey(key), quoteSessionValue(value))
 	_, err := kn.pool.Exec(ctx, query)
@@ -18,7 +20,9 @@ func (kn *KintsNorm) SetSessionVar(ctx context.Context, key, value string) error
 	return nil
 }
 
-// ResetSessionVar resets a session variable to its default value.
+// ResetSessionVar resets a session variable to its default value on one connection of the pool.
+//
+// Deprecated: it may reach another connection than SetSessionVar did. Use WithRLS, which needs no reset.
 func (kn *KintsNorm) ResetSessionVar(ctx context.Context, key string) error {
 	query := fmt.Sprintf("RESET %s", quoteSessionKey(key))
 	_, err := kn.pool.Exec(ctx, query)
@@ -28,8 +32,10 @@ func (kn *KintsNorm) ResetSessionVar(ctx context.Context, key string) error {
 	return nil
 }
 
-// SetRole executes `SET ROLE <role>` to switch the current session role.
-// Useful for RLS enforcement where queries should run as a specific database role.
+// SetRole executes `SET ROLE <role>` on one connection of the pool.
+//
+// Deprecated: it is random which queries run on that connection, and the role stays set for whoever
+// uses it next. Use WithRLS, which sets the role for one transaction.
 func (kn *KintsNorm) SetRole(ctx context.Context, role string) error {
 	query := fmt.Sprintf("SET ROLE %s", quoteSessionValue(role))
 	_, err := kn.pool.Exec(ctx, query)
@@ -39,7 +45,9 @@ func (kn *KintsNorm) SetRole(ctx context.Context, role string) error {
 	return nil
 }
 
-// ResetRole resets the session role to the default (connection user).
+// ResetRole resets the role of one connection of the pool to the connection user.
+//
+// Deprecated: it may reach another connection than SetRole did. Use WithRLS, which needs no reset.
 func (kn *KintsNorm) ResetRole(ctx context.Context) error {
 	_, err := kn.pool.Exec(ctx, "RESET ROLE")
 	if err != nil {

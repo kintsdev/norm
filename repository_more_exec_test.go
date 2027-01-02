@@ -7,25 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
-type recExecRepo struct {
-	lastSQL  string
-	lastArgs []any
-}
-
-func (r *recExecRepo) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	r.lastSQL, r.lastArgs = sql, args
-	return pgconn.CommandTag{}, nil
-}
-
-// Satisfy dbExecuter for repository paths that do not call Query
-func (r *recExecRepo) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) { return nil, nil }
-func (r *recExecRepo) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
-	return errorRow{err: nil}
-}
 
 type repUser struct {
 	ID      int64  `db:"id" norm:"primary_key,auto_increment"`
@@ -35,7 +18,7 @@ type repUser struct {
 
 func TestRepository_Update_SQL(t *testing.T) {
 	kn := &KintsNorm{}
-	ex := &recExecRepo{}
+	ex := &fakeExec{}
 	r := &repo[repUser]{kn: kn, exec: ex}
 	_ = r.Update(context.Background(), &repUser{ID: 1, Name: "a", Version: 3})
 	if ex.lastSQL != "UPDATE rep_users SET \"name\" = $1, \"version\" = \"version\" + 1 WHERE \"id\" = $2 AND \"version\" = $3" {
@@ -45,17 +28,17 @@ func TestRepository_Update_SQL(t *testing.T) {
 
 func TestRepository_Upsert_SQL(t *testing.T) {
 	kn := &KintsNorm{}
-	ex := &recExecRepo{}
+	ex := &fakeExec{}
 	r := &repo[repUser]{kn: kn, exec: ex}
 	_ = r.Upsert(context.Background(), &repUser{ID: 1, Name: "a"}, []string{"id"}, []string{"name"})
-	if ex.lastSQL != "INSERT INTO rep_users (\"name\", \"version\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\"" {
+	if ex.lastSQL != "INSERT INTO rep_users (\"id\", \"name\", \"version\") VALUES ($1, $2, $3) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\"" {
 		t.Fatalf("sql=%s", ex.lastSQL)
 	}
 }
 
 func TestRepository_Delete_CreateBatch(t *testing.T) {
 	kn := &KintsNorm{}
-	ex := &recExecRepo{}
+	ex := &fakeExec{}
 	r := &repo[repUser]{kn: kn, exec: ex}
 	_ = r.Delete(context.Background(), 1)
 	if ex.lastSQL == "" {
@@ -81,13 +64,13 @@ func TestRepository_Upsert_ZeroValuesWithDefault(t *testing.T) {
 		want       string
 	}{
 		{"left to the database", upsertItem{Name: "a", Skipped: "s"}, []string{"name"},
-			`INSERT INTO upsert_items ("name") VALUES ($1)` + conflict + `"name" = EXCLUDED."name"`},
+			`INSERT INTO upsert_items ("name") VALUES ($1)` + conflict + `"name" = EXCLUDED."name" RETURNING "id", "score", "created_at"`},
 		{"written when the caller updates the column", upsertItem{Name: "a"}, []string{"score"},
-			`INSERT INTO upsert_items ("name", "score") VALUES ($1, $2)` + conflict + `"score" = EXCLUDED."score"`},
+			`INSERT INTO upsert_items ("name", "score") VALUES ($1, $2)` + conflict + `"score" = EXCLUDED."score" RETURNING "id", "created_at"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ex := &recExecRepo{}
+			ex := &fakeExec{}
 			r := &repo[upsertItem]{kn: &KintsNorm{}, exec: ex}
 			if err := r.Upsert(context.Background(), &tt.item, []string{"name"}, tt.updateCols); err != nil {
 				t.Fatal(err)
@@ -100,7 +83,7 @@ func TestRepository_Upsert_ZeroValuesWithDefault(t *testing.T) {
 }
 
 func TestRepository_CreateCopyFrom_UnsupportedExecutor(t *testing.T) {
-	r := &repo[repUser]{kn: &KintsNorm{}, exec: &recExecRepo{}}
+	r := &repo[repUser]{kn: &KintsNorm{}, exec: &fakeExec{}}
 	_, err := r.CreateCopyFrom(context.Background(), []*repUser{{Name: "a"}}, "name")
 	var oe *ORMError
 	if !errors.As(err, &oe) || oe.Code != ErrCodeValidation {
@@ -108,11 +91,11 @@ func TestRepository_CreateCopyFrom_UnsupportedExecutor(t *testing.T) {
 	}
 }
 
-// rowExec records like recExecRepo but reports one affected row
-type rowExec struct{ recExecRepo }
+// rowExec records like fakeExec but reports one affected row
+type rowExec struct{ fakeExec }
 
 func (r *rowExec) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	_, _ = r.recExecRepo.Exec(ctx, sql, args...)
+	_, _ = r.fakeExec.Exec(ctx, sql, args...)
 	return pgconn.NewCommandTag("UPDATE 1"), nil
 }
 
@@ -149,7 +132,7 @@ func TestRepository_Update_VersionedModel(t *testing.T) {
 	}
 
 	// no row matched: a lock conflict, which is audited as a failure and runs no hook
-	err := (&repo[hookedDoc]{kn: kn, exec: &recExecRepo{}}).Update(ctx, doc)
+	err := (&repo[hookedDoc]{kn: kn, exec: &fakeExec{}}).Update(ctx, doc)
 	var oe *ORMError
 	if !errors.As(err, &oe) || oe.Code != ErrCodeTransaction {
 		t.Errorf("got %v, want a lock conflict", err)

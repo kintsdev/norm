@@ -40,7 +40,7 @@ func TestRepository_SQLFollowsTheModel(t *testing.T) {
 		args []any
 	}{
 		{"Create", func() error { return accounts.Create(ctx, entity) },
-			`INSERT INTO "Accounts" ("code", "name", "deleted_at", "updated_at") VALUES ($1, $2, $3, $4)`,
+			`INSERT INTO "Accounts" ("code", "name", "deleted_at", "updated_at") VALUES ($1, $2, $3, $4) RETURNING "seq"`,
 			[]any{"a", "n", (*time.Time)(nil), time.Time{}}},
 		{"GetByID", func() error { _, err := accounts.GetByID(ctx, "a"); return err },
 			`SELECT * FROM "Accounts" WHERE "code" = $1 AND deleted_at IS NULL LIMIT 1`, []any{"a"}},
@@ -174,5 +174,49 @@ func TestEveryWriteIsAudited(t *testing.T) {
 				t.Errorf("%s: %v is not a duplicate-key ORMError", name, err)
 			}
 		}
+	}
+}
+
+func TestBatchInserts(t *testing.T) {
+	type note struct {
+		ID   int64  `db:"id" norm:"primary_key,auto_increment"`
+		Text string `db:"text"`
+		Tag  string `db:"tag" norm:"default:'none'"`
+	}
+	batch := func(tags ...string) []batchInsert {
+		values := make([]reflect.Value, len(tags))
+		for i, tag := range tags {
+			values[i] = reflect.ValueOf(&note{Text: "t", Tag: tag}).Elem()
+		}
+		return (&repo[note]{}).batchInserts(values)
+	}
+	got := batch("", "", "", "x", "y", "")
+	want := []struct {
+		from, to int
+		query    string
+	}{
+		{0, 2, `INSERT INTO notes ("text") VALUES ($1), ($2) RETURNING "id", "tag"`},
+		{2, 3, `INSERT INTO notes ("text") VALUES ($1) RETURNING "id", "tag"`},
+		{3, 5, `INSERT INTO notes ("text", "tag") VALUES ($1, $2), ($3, $4) RETURNING "id"`},
+		{5, 6, `INSERT INTO notes ("text") VALUES ($1) RETURNING "id", "tag"`},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d statements, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].from != w.from || got[i].to != w.to || got[i].query != w.query {
+			t.Errorf("got  %d..%d %s\nwant %d..%d %s", got[i].from, got[i].to, got[i].query, w.from, w.to, w.query)
+		}
+	}
+	if !reflect.DeepEqual(got[2].args, []any{"t", "x", "t", "y"}) {
+		t.Errorf("args %v", got[2].args)
+	}
+
+	var sizes []int
+	for _, insert := range batch(make([]string, 300)...) {
+		sizes = append(sizes, insert.to-insert.from)
+	}
+	if !reflect.DeepEqual(sizes, []int{128, 128, 32, 8, 4}) {
+		t.Errorf("300 rows are split into %v", sizes)
 	}
 }

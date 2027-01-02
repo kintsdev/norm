@@ -6,7 +6,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type TxOptions struct{}
+// TxOptions are the options of BeginTx; the zero value keeps the defaults of the server
+type TxOptions struct {
+	Isolation pgx.TxIsoLevel // such as pgx.RepeatableRead or pgx.Serializable
+	ReadOnly  bool           // refuse writes
+}
 
 type TxManager interface {
 	WithTransaction(ctx context.Context, fn func(tx Transaction) error) error
@@ -16,6 +20,9 @@ type TxManager interface {
 type Transaction interface {
 	Commit(ctx context.Context) error
 	Rollback(ctx context.Context) error
+	// Repository returns a repository without a model, whose methods all return an error.
+	//
+	// Deprecated: use NewRepositoryWithExecutor with your model and Exec().
 	Repository() Repository[map[string]any]
 	Exec() dbExecuter
 	Query() *QueryBuilder
@@ -45,7 +52,14 @@ func (m *txManager) WithTransaction(ctx context.Context, fn func(tx Transaction)
 }
 
 func (m *txManager) BeginTx(ctx context.Context, opts *TxOptions) (Transaction, error) {
-	tx, err := m.kn.pool.Begin(ctx)
+	var txOptions pgx.TxOptions
+	if opts != nil {
+		txOptions.IsoLevel = opts.Isolation
+		if opts.ReadOnly {
+			txOptions.AccessMode = pgx.ReadOnly
+		}
+	}
+	tx, err := m.kn.pool.BeginTx(ctx, txOptions)
 	if err != nil {
 		return nil, err
 	}

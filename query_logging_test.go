@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type recLogger struct{ lines []string }
@@ -22,14 +25,21 @@ func (l *recLogger) Error(msg string, fields ...Field) { l.log("error", msg, fie
 type recMetrics struct {
 	NoopMetrics
 	queries int
+	errors  []string
 }
 
 func (m *recMetrics) QueryDuration(time.Duration, string) { m.queries++ }
+func (m *recMetrics) ErrorCount(errorType string)         { m.errors = append(m.errors, errorType) }
 
 // Every way to run a statement logs, measures and masks alike.
 func TestEveryStatementIsObserved(t *testing.T) {
+	type note struct {
+		ID   int64  `db:"id" norm:"primary_key,auto_increment"`
+		Text string `db:"text"`
+	}
 	ctx := context.Background()
 	out := &[]map[string]any{}
+	notes := func(qb *QueryBuilder) *repo[note] { return &repo[note]{kn: qb.kn, exec: qb.exec} }
 	calls := map[string]func(*QueryBuilder) error{
 		"query": func(qb *QueryBuilder) error { return qb.Where("a = ?", "secret").Find(ctx, out) },
 		"exec":  func(qb *QueryBuilder) error { return qb.Raw("DELETE FROM t WHERE a = ?", "secret").Exec(ctx) },
@@ -53,6 +63,15 @@ func TestEveryStatementIsObserved(t *testing.T) {
 			_, err := qb.Set("a = ?", "secret").Returning("a").ExecUpdate(ctx, out)
 			return err
 		},
+		"query repository create": func(qb *QueryBuilder) error { return notes(qb).Create(ctx, &note{Text: "secret"}) },
+		"query repository upsert": func(qb *QueryBuilder) error {
+			return notes(qb).Upsert(ctx, &note{Text: "secret"}, []string{"text"}, []string{"text"})
+		},
+		"exec repository update": func(qb *QueryBuilder) error { return notes(qb).Update(ctx, &note{ID: 1, Text: "secret"}) },
+		"exec repository update partial": func(qb *QueryBuilder) error {
+			return notes(qb).UpdatePartial(ctx, 1, map[string]any{"text": "secret"})
+		},
+		"exec repository delete": func(qb *QueryBuilder) error { return notes(qb).Delete(ctx, "secret") },
 	}
 	for name, call := range calls {
 		kind, _, _ := strings.Cut(name, " ")
@@ -64,8 +83,8 @@ func TestEveryStatementIsObserved(t *testing.T) {
 				if err := call((&QueryBuilder{kn: kn, exec: &fakeExec{err: boom, delay: time.Microsecond}}).Table("t")); !errors.Is(err, boom) {
 					t.Fatalf("got %v", err)
 				}
-				if len(logger.lines) != 3 || metrics.queries != 1 {
-					t.Fatalf("%d measurements, log:\n%s", metrics.queries, strings.Join(logger.lines, "\n"))
+				if len(logger.lines) != 3 || metrics.queries != 1 || !slices.Equal(metrics.errors, []string{"other"}) {
+					t.Fatalf("%d measurements, errors %q, log:\n%s", metrics.queries, metrics.errors, strings.Join(logger.lines, "\n"))
 				}
 				for i, start := range []string{"debug " + kind, "warn slow_" + kind, "error " + kind + "_error"} {
 					line := logger.lines[i]
@@ -98,6 +117,27 @@ func TestLogModes(t *testing.T) {
 		_ = qb.Find(context.Background(), &[]map[string]any{})
 		if len(logger.lines) != tt.want {
 			t.Errorf("mode %d, Debug() %v: %d lines, want %d", tt.mode, tt.debug, len(logger.lines), tt.want)
+		}
+	}
+}
+
+func TestErrorType(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{&pgconn.PgError{Code: "23505"}, "duplicate"},
+		{&pgconn.PgError{Code: "23503"}, "constraint"},
+		{&pgconn.PgError{Code: "40001"}, "transaction"},
+		{&pgconn.PgError{Code: "42703"}, "invalid_column"},
+		{fmt.Errorf("dial: %w", &pgconn.ConnectError{}), "connection"},
+		{errCircuitOpen, "connection"},
+		{&pgconn.PgError{Code: "42601"}, "validation"},
+		{context.Canceled, "transaction"},
+		{errors.New("boom"), "other"},
+	} {
+		if got := errorType(tt.err); got != tt.want {
+			t.Errorf("%v: %q, want %q", tt.err, got, tt.want)
 		}
 	}
 }
