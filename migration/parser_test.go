@@ -47,15 +47,6 @@ func TestQuoteIdent(t *testing.T) {
 	}
 }
 
-func TestCanonicalPgType(t *testing.T) {
-	if canonicalPgType("integer", -1) != "INTEGER" {
-		t.Fatalf("int")
-	}
-	if canonicalPgType("character varying", 50) != "varchar(50)" {
-		t.Fatalf("varchar len")
-	}
-}
-
 func TestGenerateCreateTableSQL(t *testing.T) {
 	mi := parseModel(mUser{})
 	sqls := generateCreateTableSQL(mi)

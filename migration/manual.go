@@ -74,6 +74,7 @@ func (m *Migrator) MigrateDownDir(ctx context.Context, dir string, steps int) er
 		if err != nil {
 			return err
 		}
+		applied = slices.DeleteFunc(applied, func(v int64) bool { return v < 0 }) // recorded by AutoMigrate
 		for _, v := range applied[:min(max(steps, 1), len(applied))] {
 			i := slices.IndexFunc(pairs, func(p filePair) bool { return p.version == v })
 			if i < 0 || pairs[i].down.isEmpty() {

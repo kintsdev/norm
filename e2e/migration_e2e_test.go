@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -213,7 +214,7 @@ func TestPlan_ReportsQueryErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, source := range []string{"information_schema.tables", "information_schema.columns", "pg_index", "pg_constraint", "pg_description"} {
+	for _, source := range []string{"information_schema.tables", "pg_attribute", "pg_index", "pg_constraint", "pg_description"} {
 		poolCfg.ConnConfig.Tracer = failQueries{containing: "FROM " + source}
 		pool, err := pgxpool.NewWithConfig(testCtx(t), poolCfg)
 		if err != nil {
@@ -397,4 +398,74 @@ func TestGoMigrations_Errors(t *testing.T) {
 	wantErrorContaining(t, db.MigrateDownGo(ctx, registry, 1), "go migration 2 (two) down failed: boom")
 	mustExec(t, db, `DELETE FROM schema_migrations WHERE version = 2`)
 	wantErrorContaining(t, db.MigrateDownGo(ctx, registry, 1), "go migration 1: Down function not provided")
+}
+
+type migSample struct {
+	ID      int64     `db:"id" norm:"primary_key,auto_increment"`
+	Price   float64   `db:"price" norm:"type:decimal(10,2)"`
+	Whole   float64   `db:"whole" norm:"type:numeric(8)"`
+	Free    float64   `db:"free" norm:"type:numeric"`
+	Small   int16     `db:"small" norm:"type:smallint"`
+	Short   int32     `db:"short" norm:"type:int4"`
+	Local   time.Time `db:"local" norm:"type:timestamp"`
+	Exact   time.Time `db:"exact" norm:"type:timestamptz(3)"`
+	Day     time.Time `db:"day" norm:"type:date"`
+	Code    string    `db:"code" norm:"type:char(3)"`
+	Name    string    `db:"name" norm:"varchar(40)"`
+	Tags    []string  `db:"tags" norm:"type:text[]"`
+	Payload []byte    `db:"payload" norm:"type:jsonb"`
+}
+
+// A table that AutoMigrate has just created from a model has the types of the model.
+func TestPlan_TypesOfAnUpToDateTable(t *testing.T) {
+	db := connect(t, freshDatabase(t))
+	if err := db.AutoMigrate(&migSample{}); err != nil {
+		t.Fatal(err)
+	}
+	planned := func() []string {
+		plan, err := migration.NewMigrator(db.Pool()).Plan(testCtx(t), &migSample{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Sorted(slices.Values(slices.Concat(plan.Warnings, plan.UnsafeStatements)))
+	}
+	wantNames(t, planned())
+	mustExec(t, db, `ALTER TABLE mig_samples ALTER price TYPE numeric(12,2), ALTER tags TYPE int[] USING NULL`)
+	wantNames(t, planned(),
+		"type change for mig_samples.price: numeric(12,2) -> decimal(10,2)",
+		`ALTER TABLE "mig_samples" ALTER COLUMN "price" TYPE decimal(10,2) USING "price"::decimal(10,2)`,
+		"type change for mig_samples.tags: integer[] -> text[]",
+		`ALTER TABLE "mig_samples" ALTER COLUMN "tags" TYPE text[] USING "tags"::text[]`)
+}
+
+// AutoMigrate must not take the version numbers of the files, nor stand in the way of a rollback.
+func TestAutoMigrateAndFilesShareTheTable(t *testing.T) {
+	db := connect(t, freshDatabase(t))
+	ctx := testCtx(t)
+	versions := func(want ...string) {
+		t.Helper()
+		wantNames(t, names(t, db, `SELECT version::text FROM schema_migrations`), want...)
+	}
+	if err := db.AutoMigrate(&migOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	versions("-1")
+	dir := migrationDir(t, map[string]string{"0001_t.up.sql": `CREATE TABLE t (id INT)`, "0001_t.down.sql": `DROP TABLE t`})
+	if err := db.MigrateUpDir(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	wantNames(t, names(t, db, tableNames), "mig_owners", "schema_migrations", "t")
+	for range 2 {
+		if err := db.AutoMigrate(&migOwner{}, &migPet{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	versions("-2", "-1", "1")
+
+	db.SetManualMigrationOptions(migration.ManualOptions{AllowTableDrop: true})
+	if err := db.MigrateDownDir(ctx, dir, 5); err != nil {
+		t.Fatal(err)
+	}
+	versions("-2", "-1")
+	wantNames(t, names(t, db, tableNames), "mig_owners", "mig_pets", "schema_migrations")
 }

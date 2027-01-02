@@ -21,7 +21,7 @@ type table struct {
 }
 
 type column struct {
-	dataType string
+	dataType string // see canonicalPgType
 	nullable bool
 }
 
@@ -30,7 +30,6 @@ func readSchema(ctx context.Context, db querier) (map[string]*table, error) {
 	tables := map[string]*table{}
 	var name, item, text string
 	var flag bool
-	var length int32
 	// each calls fn for every row; fn only gets tables that the first query found
 	each := func(sql string, dest []any, fn func(t *table)) error {
 		rows, err := db.Query(ctx, sql)
@@ -63,10 +62,12 @@ func readSchema(ctx context.Context, db querier) (map[string]*table, error) {
 		return nil, err
 	}
 	if err := each(`
-		SELECT table_name, column_name, data_type, is_nullable = 'YES', COALESCE(character_maximum_length, -1)
-		FROM information_schema.columns
-		WHERE table_schema = 'public'`, []any{&name, &item, &text, &flag, &length},
-		func(t *table) { t.columns[item] = column{dataType: canonicalPgType(text, length), nullable: flag} }); err != nil {
+		SELECT t.relname, a.attname, format_type(a.atttypid, a.atttypmod), NOT (a.attnotnull OR y.typnotnull)
+		FROM pg_attribute a
+		JOIN pg_class t ON t.oid = a.attrelid
+		JOIN pg_type y ON y.oid = a.atttypid
+		WHERE t.relnamespace = 'public'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped`, []any{&name, &item, &text, &flag},
+		func(t *table) { t.columns[item] = column{dataType: canonicalPgType(text), nullable: flag} }); err != nil {
 		return nil, err
 	}
 	if err := each(`

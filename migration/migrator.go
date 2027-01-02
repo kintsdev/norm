@@ -1,11 +1,13 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -174,9 +176,9 @@ func (p *PlanResult) planColumns(existing *table, mi modelInfo) {
 			p.Statements = append(p.Statements, stmt)
 			continue
 		}
-		want, haveType := strings.ToLower(normalizeType(f)), strings.ToLower(have.dataType)
-		if want != "" && haveType != "" && want != haveType {
-			p.Warnings = append(p.Warnings, fmt.Sprintf("type change for %s.%s: %s -> %s", mi.TableName, f.DBName, haveType, want))
+		want := strings.ToLower(normalizeType(f))
+		if want != "" && canonicalPgType(want) != have.dataType {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("type change for %s.%s: %s -> %s", mi.TableName, f.DBName, have.dataType, want))
 			p.UnsafeStatements = append(p.UnsafeStatements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s", table, name, want, name, want))
 		}
 		if f.NotNull && have.nullable {
@@ -291,15 +293,16 @@ func (m *Migrator) AutoMigrateWithOptions(ctx context.Context, opts ApplyOptions
 	})
 }
 
-// recordPlan records the applied statements under the next version, unless the same ones are there
-// already. A plan that only makes sure that schema_migrations exists counts for an empty table.
+// recordPlan records the applied statements, unless the same ones are there already. The versions go
+// down from -1, because the positive ones belong to migration files and Go migrations. A plan that
+// only makes sure that schema_migrations exists counts for an empty table.
 func recordPlan(ctx context.Context, tx pgx.Tx, stmts []string) error {
 	isNew := `NOT EXISTS (SELECT 1 FROM schema_migrations WHERE checksum = $1)`
 	if len(stmts) == 1 {
 		isNew = `COUNT(*) = 0`
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum)
-		SELECT COALESCE(MAX(version), 0) + 1, $1::text FROM schema_migrations HAVING `+isNew, computeChecksum(strings.Join(stmts, ";")))
+		SELECT LEAST(MIN(version), 0) - 1, $1::text FROM schema_migrations HAVING `+isNew, computeChecksum(strings.Join(stmts, ";")))
 	return err
 }
 
@@ -308,30 +311,37 @@ func computeChecksum(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// canonicalPgType converts information_schema types into our normalized tokens
-func canonicalPgType(dataType string, charLen int32) string {
-	dt := strings.ToLower(strings.TrimSpace(dataType))
-	switch dt {
-	case "integer":
-		return "INTEGER"
-	case "bigint":
-		return "BIGINT"
-	case "boolean":
-		return "BOOLEAN"
-	case "real":
-		return "REAL"
-	case "double precision":
-		return "DOUBLE PRECISION"
-	case "text":
-		return "TEXT"
-	case "timestamp with time zone":
-		return "TIMESTAMPTZ"
-	case "character varying":
-		if charLen > 0 {
-			return fmt.Sprintf("varchar(%d)", charLen)
-		}
-		return "varchar"
-	default:
-		return strings.ToUpper(dataType)
+// pgTypeNames maps the other names of a type to the one used in plans
+var pgTypeNames = map[string]string{
+	"int": "integer", "int4": "integer", "serial": "integer", "serial4": "integer",
+	"int8": "bigint", "bigserial": "bigint", "serial8": "bigint",
+	"int2": "smallint", "smallserial": "smallint", "serial2": "smallint",
+	"bool": "boolean", "float4": "real", "float8": "double precision", "float": "double precision",
+	"decimal": "numeric", "character varying": "varchar", "character": "char", "bpchar": "char", "bit varying": "varbit",
+	"timestamp with time zone": "timestamptz", "timestamp without time zone": "timestamp",
+	"time with time zone": "timetz", "time without time zone": "time",
+}
+
+var pgTypeRe = regexp.MustCompile(`^([^(\[]*)(\([^)]*\))?([^\[]*)(\[.*)?$`)
+
+// canonicalPgType gives the different spellings of a type, such as DECIMAL(10, 2) and numeric(10,2),
+// one form, so that the type of a model can be compared with the one in the database
+func canonicalPgType(dataType string) string {
+	part := pgTypeRe.FindStringSubmatch(strings.ToLower(dataType))
+	if part == nil {
+		return strings.ToLower(dataType)
 	}
+	name := strings.Join(strings.Fields(part[1]+" "+part[3]), " ") // timestamp(3) with time zone
+	name = cmp.Or(pgTypeNames[name], name)
+	modifier := strings.ReplaceAll(part[2], " ", "")
+	switch {
+	case name == "numeric" && modifier != "" && !strings.Contains(modifier, ","):
+		modifier = strings.TrimSuffix(modifier, ")") + ",0)"
+	case name == "char" && modifier == "":
+		modifier = "(1)"
+	}
+	if part[4] != "" { // Postgres ignores the size and number of array dimensions
+		modifier += "[]"
+	}
+	return name + modifier
 }
