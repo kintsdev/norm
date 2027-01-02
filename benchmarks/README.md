@@ -17,66 +17,66 @@ Medians; lower is better everywhere. The last two columns compare GORM with norm
 
 | Operation | pgx | norm | gorm | gorm-tuned | gorm vs norm | gorm-tuned vs norm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Get by ID | 21.1 | 22.0 | 27.3 | 27.2 | +24% | +24% |
-| Get by ID, parallel | 6.4 | 7.2 | 13.7 | 13.3 | +90% | +84% |
-| Find 100 rows | 73.9 | 80.8 | 212 | 215 | +163% | +166% |
-| Find 1000 rows | 350 | 358 | 1368 | 1373 | +283% | +284% |
-| Page of 25 + COUNT | 147.0 | 123.5 | 173.6 | 176.2 | +41% | +43% |
-| Lazy load, 10 children | 23.4 | 25.3 | 34.3 | 34.5 | +36% | +37% |
-| Eager load, 100 parents with 10 children each | 249 | 441 | 1076 | 1089 | +144% | +147% |
-| Insert | 24.1 | 26.7 | 57.8 | 31.9 | +116% | +19% |
-| Insert in a transaction | 48.0 | 51.5 | 57.6 | 57.8 | +12% | +12% |
-| Update full row | 22.7 | 25.6 | 58.0 | 30.6 | +126% | +19% |
-| Update one column | 21.8 | 23.6 | 52.9 | 26.2 | +124% | +11% |
-| Upsert, existing row | 23.4 | 27.4 | 57.9 | 32.4 | +111% | +18% |
-| Soft delete by ID | 28.2 | 28.9 | 58.7 | 32.3 | +103% | +12% |
-| Delete by ID | 19.8 | 19.8 | 49.8 | 21.8 | +151% | +10% |
+| Get by ID | 21.2 | 21.4 | 27.2 | 27.2 | +27% | +27% |
+| Get by ID, parallel | 6.5 | 6.9 | 13.8 | 13.2 | +100% | +92% |
+| Find 100 rows | 74.0 | 72.7 | 213 | 214 | +193% | +195% |
+| Find 1000 rows | 351 | 332 | 1377 | 1356 | +315% | +309% |
+| Page of 25 + COUNT | 145.1 | 121.8 | 174.6 | 173.0 | +43% | +42% |
+| Lazy load, 10 children | 24.3 | 25.9 | 35.4 | 35.0 | +36% | +35% |
+| Eager load, 100 parents with 10 children each | 261 | 286 | 1107 | 1084 | +288% | +279% |
+| Insert | 23.6 | 26.3 | 56.6 | 32.0 | +115% | +22% |
+| Insert in a transaction | 48.7 | 51.1 | 57.7 | 57.5 | +13% | +13% |
+| Update full row | 22.6 | 23.5 | 58.2 | 30.6 | +147% | +30% |
+| Update one column | 21.5 | 22.6 | 53.2 | 26.2 | +135% | +16% |
+| Upsert, existing row | 23.3 | 26.2 | 57.8 | 32.6 | +120% | +24% |
+| Soft delete by ID | 29.2 | 29.5 | 60.4 | 33.3 | +105% | +13% |
+| Delete by ID | 19.3 | 19.3 | 49.5 | 22.5 | +157% | +17% |
 
 ### Memory (KiB per operation, `B/op`)
 
 | Operation | pgx | norm | gorm | gorm-tuned | gorm vs norm | gorm-tuned vs norm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Get by ID | 1.3 | 2.7 | 6.9 | 6.9 | 2.5x | 2.5x |
-| Get by ID, parallel | 1.3 | 2.7 | 6.9 | 6.9 | 2.5x | 2.5x |
-| Find 100 rows | 41.4 | 42.5 | 91.8 | 91.9 | 2.2x | 2.2x |
-| Find 1000 rows | 303 | 305 | 760 | 760 | 2.5x | 2.5x |
-| Page of 25 + COUNT | 11.4 | 13.7 | 30.5 | 30.6 | 2.2x | 2.2x |
-| Lazy load, 10 children | 2.3 | 3.5 | 8.1 | 8.1 | 2.3x | 2.4x |
-| Eager load, 100 parents with 10 children each | 147 | 203 | 377 | 377 | 1.9x | 1.9x |
-| Insert | 0.5 | 2.6 | 9.1 | 7.2 | 3.5x | 2.8x |
-| Insert in a transaction | 1.1 | 3.2 | 10.7 | 10.4 | 3.3x | 3.2x |
-| Update full row | 0.6 | 2.6 | 12.5 | 10.3 | 4.8x | 4.0x |
-| Update one column | 0.4 | 1.7 | 8.5 | 5.5 | 5.0x | 3.2x |
-| Upsert, existing row | 0.5 | 3.3 | 11.0 | 8.2 | 3.3x | 2.5x |
-| Soft delete by ID | 0.4 | 0.7 | 8.0 | 5.0 | 11.4x | 7.1x |
-| Delete by ID | 0.4 | 0.7 | 7.2 | 4.2 | 10.8x | 6.2x |
+| Get by ID | 1.3 | 2.0 | 6.9 | 6.9 | 3.4x | 3.4x |
+| Get by ID, parallel | 1.3 | 2.0 | 6.9 | 6.9 | 3.4x | 3.4x |
+| Find 100 rows | 41.4 | 17.8 | 91.8 | 91.9 | 5.1x | 5.1x |
+| Find 1000 rows | 303 | 158 | 760 | 760 | 4.8x | 4.8x |
+| Page of 25 + COUNT | 11.4 | 8.2 | 30.5 | 30.6 | 3.7x | 3.8x |
+| Lazy load, 10 children | 2.3 | 3.6 | 8.1 | 8.1 | 2.2x | 2.2x |
+| Eager load, 100 parents with 10 children each | 147 | 105 | 377 | 377 | 3.6x | 3.6x |
+| Insert | 0.5 | 1.6 | 9.1 | 7.2 | 5.6x | 4.4x |
+| Insert in a transaction | 1.1 | 2.3 | 10.7 | 10.4 | 4.7x | 4.6x |
+| Update full row | 0.6 | 0.9 | 12.5 | 10.3 | 13.5x | 11.2x |
+| Update one column | 0.4 | 1.0 | 8.5 | 5.5 | 8.8x | 5.7x |
+| Upsert, existing row | 0.5 | 2.1 | 11.0 | 8.2 | 5.2x | 3.9x |
+| Soft delete by ID | 0.4 | 0.5 | 8.0 | 5.0 | 17.1x | 10.7x |
+| Delete by ID | 0.4 | 0.5 | 7.2 | 4.2 | 15.8x | 9.1x |
 
 ### Allocations (per operation, `allocs/op`)
 
 | Operation | pgx | norm | gorm | gorm-tuned | gorm vs norm | gorm-tuned vs norm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Get by ID | 22 | 42 | 112 | 114 | 2.7x | 2.7x |
-| Get by ID, parallel | 22 | 42 | 112 | 114 | 2.7x | 2.7x |
-| Find 100 rows | 326 | 338 | 1,904 | 1,906 | 5.6x | 5.6x |
-| Find 1000 rows | 3,031 | 3,041 | 18,864 | 18,867 | 6.2x | 6.2x |
-| Page of 25 + COUNT | 109 | 146 | 621 | 625 | 4.3x | 4.3x |
-| Lazy load, 10 children | 30 | 44 | 163 | 165 | 3.7x | 3.8x |
-| Eager load, 100 parents with 10 children each | 1,657 | 4,898 | 12,321 | 12,325 | 2.5x | 2.5x |
-| Insert | 11 | 58 | 113 | 86 | 1.9x | 1.5x |
-| Insert in a transaction | 23 | 72 | 120 | 123 | 1.7x | 1.7x |
-| Update full row | 12 | 85 | 133 | 103 | 1.6x | 1.2x |
-| Update one column | 11 | 56 | 102 | 71 | 1.8x | 1.3x |
-| Upsert, existing row | 9 | 72 | 122 | 94 | 1.7x | 1.3x |
-| Soft delete by ID | 7 | 16 | 100 | 69 | 6.2x | 4.3x |
-| Delete by ID | 7 | 16 | 79 | 48 | 4.9x | 3.0x |
+| Get by ID | 22 | 24 | 112 | 114 | 4.7x | 4.8x |
+| Get by ID, parallel | 22 | 24 | 112 | 114 | 4.7x | 4.8x |
+| Find 100 rows | 326 | 34 | 1,904 | 1,906 | 56.0x | 56.1x |
+| Find 1000 rows | 3,031 | 47 | 18,864 | 18,866 | 401.4x | 401.4x |
+| Page of 25 + COUNT | 109 | 63 | 621 | 625 | 9.9x | 9.9x |
+| Lazy load, 10 children | 30 | 31 | 163 | 165 | 5.3x | 5.3x |
+| Eager load, 100 parents with 10 children each | 1,657 | 182 | 12,321 | 12,324 | 67.7x | 67.7x |
+| Insert | 11 | 23 | 113 | 86 | 4.9x | 3.7x |
+| Insert in a transaction | 23 | 37 | 120 | 123 | 3.2x | 3.3x |
+| Update full row | 12 | 13 | 133 | 103 | 10.2x | 7.9x |
+| Update one column | 11 | 15 | 102 | 71 | 6.8x | 4.7x |
+| Upsert, existing row | 9 | 25 | 122 | 94 | 4.9x | 3.8x |
+| Soft delete by ID | 7 | 8 | 100 | 69 | 12.5x | 8.6x |
+| Delete by ID | 7 | 8 | 79 | 48 | 9.9x | 6.0x |
 
 ### Bulk insert, 500 rows
 
 | Method | Time | Memory | Allocations |
 | --- | ---: | ---: | ---: |
-| norm `CreateCopyFrom` | 2.1 ms | 295 KiB | 4,570 |
-| norm `CreateBatch` | 2.7 ms | 935 KiB | 9,420 |
-| gorm `Create(&slice)` | 3.4 ms | 1,300 KiB | 13,043 |
+| norm `CreateCopyFrom` | 2.0 ms | 236 KiB | 3,066 |
+| norm `CreateBatch` | 2.6 ms | 569 KiB | 3,219 |
+| gorm `Create(&slice)` | 3.4 ms | 1,299 KiB | 13,042 |
 
 Measured on 2027-01-02: Apple M3, PostgreSQL 18.2 in Docker (6 CPUs), client in the same container over a unix socket, Go 1.27.5, pgx 5.14.1, GORM 1.31.2. At least 16 rounds per benchmark.
 
@@ -90,6 +90,7 @@ Measured on 2027-01-02: Apple M3, PostgreSQL 18.2 in Docker (6 CPUs), client in 
   - norm's `Update` also checks the version column.
   - norm sends the COUNT and the SELECT of a page in one round trip, the other variants in two. That is most of its lead over hand-written pgx there.
   - For an eager load every variant runs two queries, one for the parents and one for all children. norm uses `EagerLoadMany`, GORM `Preload`.
+  - norm allocates less than hand-written pgx for many rows, because `Scan` allocates every text on its own. In norm the short texts of neighbouring rows share blocks of up to 1 KiB, so a program that keeps one of them keeps its block.
   - `CreateCopyFrom` uses `COPY`, which cannot return generated IDs. `CreateBatch` and GORM's `Create` set them.
 
 ## Running

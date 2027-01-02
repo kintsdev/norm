@@ -163,19 +163,17 @@ Only micro (root package):
 go test -bench=. -benchmem -run=^$
 ```
 
-Examples (Apple M3, Go 1.22, local PG):
+Micro benchmarks on an Apple M3 with Go 1.27:
 
-- Placeholder conversion and builder (ns–µs level)
-  - `ConvertQMarks`: ~300 ns/op, 192 B/op, 2 alloc/op
-  - `ConvertNamedToPgPlaceholders` (scalars/reuse, slice expansion): ~390–690 ns/op
-  - `StructMapper` (cached): ~9 ns/op, 0 alloc/op
-  - `Build SELECT with JOINs`: ~1.1 µs/op
+| Step | Time | Memory | Allocations |
+| --- | ---: | ---: | ---: |
+| `ConvertQMarks` | 284 ns | 160 B | 1 |
+| `ConvertNamedToPgPlaceholders`, scalars and reuse | 259 ns | 144 B | 3 |
+| `ConvertNamedToPgPlaceholders`, slice expansion | 385 ns | 408 B | 13 |
+| `StructMapper`, cached | 8 ns | 0 B | 0 |
+| Build a SELECT with JOINs | 780 ns | 1,243 B | 24 |
 
-- E2E (depends on DB latency)
-  - `FindPage` (COUNT + SELECT in one round trip): ~0.3 ms/op
-  - `Scan 100 rows`: ~0.25–0.30 ms/op
-  - `CopyFrom(500 rows)`: ~0.08 ms/op
-  - Single-row writes (Insert/Upsert/Tx): ~6–7 ms/op
+[benchmarks/README.md](benchmarks/README.md) compares whole operations with GORM and hand-written pgx.
 
 Notes:
 - Results vary by CPU, Go version, and Postgres settings; numbers above are indicative.
