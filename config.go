@@ -14,7 +14,7 @@ type Config struct {
 	Database               string
 	Username               string
 	Password               string
-	SSLMode                string
+	SSLMode                string // empty means PGSSLMODE or else prefer: TLS if the server offers it
 	MaxConnections         int32
 	MinConnections         int32
 	MaxConnLifetime        time.Duration
@@ -35,10 +35,6 @@ type Config struct {
 
 // ConnString returns a PostgreSQL connection string compatible with pgx
 func (c *Config) ConnString() string {
-	ssl := c.SSLMode
-	if ssl == "" {
-		ssl = "disable"
-	}
 	host := c.Host
 	if host == "" {
 		host = "localhost"
@@ -65,7 +61,7 @@ func (c *Config) ConnString() string {
 	add("dbname", c.Database)
 	add("user", c.Username)
 	add("password", c.Password)
-	add("sslmode", ssl)
+	add("sslmode", c.SSLMode)
 	add("application_name", c.ApplicationName)
 	// whole seconds only, and 0 means no timeout: round up
 	add("connect_timeout", strconv.Itoa(int(math.Ceil(c.ConnectTimeout.Seconds()))))

@@ -61,3 +61,16 @@ func TestSplitSQLStatements(t *testing.T) {
 		t.Fatalf("split: %v", parts)
 	}
 }
+
+type byPointer struct{ ID int64 }
+
+func (*byPointer) TableName() string       { return "custom" }
+func (*byPointer) RenameTableFrom() string { return "old" }
+
+func TestParseModel_MethodsWithPointerReceiver(t *testing.T) {
+	for _, model := range []any{byPointer{}, &byPointer{}} {
+		if mi := parseModel(model); mi.TableName != "custom" || mi.RenameTableFrom != "old" {
+			t.Errorf("%T: %+v", model, mi)
+		}
+	}
+}

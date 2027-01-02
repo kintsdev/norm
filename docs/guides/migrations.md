@@ -38,7 +38,13 @@ db.SetManualMigrationOptions(migration.ManualOptions{AllowTableDrop: false, Allo
 
 A file is sent to the server as it is, so function bodies and quoted semicolons are fine. All pending files run in one transaction: a statement that fails undoes them all. Two files with the same version and direction are an error.
 
-Both ways record what they applied in `schema_migrations`: files and Go migrations under their own version, `AutoMigrate` under -1, -2 and so on. Earlier releases numbered `AutoMigrate` from 1 upwards, so a file with the same version is taken for applied and skipped. If you have such a row, free its version before you add the file:
+Both ways record what they applied in `schema_migrations`: files and Go migrations under their own version, `AutoMigrate` under -1, -2 and so on. A file and a Go migration must not have the same version. An applied file must not change: `MigrateUpDir` compares it with the recorded checksum and returns an error if it differs. Line endings do not count. Write a new file instead. If the change is harmless, such as a comment, clear the checksum:
+
+```sql
+UPDATE schema_migrations SET checksum = NULL WHERE version = 1;
+```
+
+Earlier releases numbered `AutoMigrate` from 1 upwards, so a file with the same version fails with this error, too. Free the version, and the file is applied:
 
 ```sql
 UPDATE schema_migrations

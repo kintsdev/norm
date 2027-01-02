@@ -12,12 +12,12 @@ import (
 // EagerLoadMany loads related rows of type R for the given parents of type T using childForeignKey.
 // getParentID extracts the parent id used to match against childForeignKey.
 // It groups children by childForeignKey matching each parent's id and invokes set(parent, children).
+// Soft-deleted children are left out.
 func EagerLoadMany[T any, R any](ctx context.Context, kn *KintsNorm, parents []*T, getParentID func(*T) any, childForeignKey string, set func(parent *T, children []*R)) error {
 	if len(parents) == 0 {
 		return nil
 	}
-	rType := reflect.TypeFor[R]()
-	fk, ok := core.StructMapper(rType).FieldsByColumn[strings.ToLower(childForeignKey)]
+	fk, ok := core.StructMapper(reflect.TypeFor[R]()).FieldsByColumn[strings.ToLower(childForeignKey)]
 	if !ok {
 		return fmt.Errorf("child foreign key column not found in struct: %s", childForeignKey)
 	}
@@ -27,7 +27,7 @@ func EagerLoadMany[T any, R any](ctx context.Context, kn *KintsNorm, parents []*
 	}
 	// Query children by IN
 	var children []R
-	if err := kn.Query().Table(tableName(rType)).WhereNamed(childForeignKey+" IN :ids", map[string]any{"ids": ids}).Find(ctx, &children); err != nil {
+	if err := kn.Model(new(R)).WhereNamed(childForeignKey+" IN :ids", map[string]any{"ids": ids}).Find(ctx, &children); err != nil {
 		return err
 	}
 	// Group by child FK
@@ -51,10 +51,10 @@ func relationKey(id reflect.Value) string {
 	return fmt.Sprint(id)
 }
 
-// LazyLoadMany loads children by a single parent ID via childForeignKey
+// LazyLoadMany loads children by a single parent ID via childForeignKey, without soft-deleted ones
 func LazyLoadMany[R any](ctx context.Context, kn *KintsNorm, parentID any, childForeignKey string) ([]*R, error) {
 	var rows []R
-	if err := kn.Query().Table(tableName(reflect.TypeFor[R]())).Where(childForeignKey+" = ?", parentID).Find(ctx, &rows); err != nil {
+	if err := kn.Model(new(R)).Where(childForeignKey+" = ?", parentID).Find(ctx, &rows); err != nil {
 		return nil, err
 	}
 	out := make([]*R, 0, len(rows))

@@ -469,3 +469,25 @@ func TestAutoMigrateAndFilesShareTheTable(t *testing.T) {
 	versions("-2", "-1")
 	wantNames(t, names(t, db, tableNames), "mig_owners", "mig_pets", "schema_migrations")
 }
+
+func TestMigrateUpDir_ChangedFile(t *testing.T) {
+	db := connect(t, freshDatabase(t))
+	up := func(sql string) error {
+		return db.MigrateUpDir(testCtx(t), migrationDir(t, map[string]string{"1_t.up.sql": sql, "2_u.up.sql": "CREATE TABLE IF NOT EXISTS u (id INT)"}))
+	}
+	for _, sql := range []string{"CREATE TABLE t (\n\tid INT)", "CREATE TABLE t (\r\n\tid INT)"} { // git may change line endings
+		if err := up(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustExec(t, db, `DROP TABLE u`, `DELETE FROM schema_migrations WHERE version = 2`)
+	err := up("CREATE TABLE t (id BIGINT)")
+	wantCode(t, err, kintsnorm.ErrCodeMigration)
+	wantErrorContaining(t, err, "version 1 is applied, but not with the content of")
+	wantNames(t, names(t, db, tableNames), "schema_migrations", "t") // nothing else was applied
+
+	mustExec(t, db, `UPDATE schema_migrations SET checksum = NULL`) // nothing to compare with
+	if err := up("CREATE TABLE t (id BIGINT)"); err != nil {
+		t.Error(err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -174,6 +175,40 @@ func TestEveryWriteIsAudited(t *testing.T) {
 				t.Errorf("%s: %v is not a duplicate-key ORMError", name, err)
 			}
 		}
+	}
+}
+
+func TestWritesOfAMissingRow(t *testing.T) {
+	type note struct {
+		ID        int64      `db:"id" norm:"primary_key,auto_increment"`
+		Text      string     `db:"text"`
+		DeletedAt *time.Time `db:"deleted_at"`
+	}
+	ctx := context.Background()
+	var audited []error
+	kn := &KintsNorm{auditHook: AuditHookFunc(func(_ context.Context, e AuditEntry) { audited = append(audited, e.Err) })}
+	repo := NewRepositoryWithExecutor[note](kn, &fakeExec{tag: "UPDATE 0"})
+	for name, err := range map[string]error{
+		"Update":        repo.Update(ctx, &note{ID: 1}),
+		"UpdatePartial": repo.UpdatePartial(ctx, 1, map[string]any{"text": "b"}),
+		"Delete":        repo.Delete(ctx, 1),
+		"SoftDelete":    repo.SoftDelete(ctx, 1),
+		"Restore":       repo.Restore(ctx, 1),
+	} {
+		var oe *ORMError
+		if !errors.As(err, &oe) || oe.Code != ErrCodeNotFound {
+			t.Errorf("%s: got %v, want not found", name, err)
+		}
+	}
+	if len(audited) != 5 || slices.Contains(audited, nil) {
+		t.Errorf("audited %v", audited)
+	}
+	// these may well find nothing to do
+	if _, err := repo.SoftDeleteAll(ctx); err != nil {
+		t.Errorf("SoftDeleteAll: %v", err)
+	}
+	if _, err := repo.PurgeTrashed(ctx); err != nil {
+		t.Errorf("PurgeTrashed: %v", err)
 	}
 }
 

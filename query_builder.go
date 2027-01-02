@@ -35,6 +35,7 @@ type QueryBuilder struct {
 	// write ops
 	op            string // "insert" | "update" | "delete"
 	deleteHard    bool   // when true, build hard DELETE instead of soft delete
+	allRows       bool   // allow Delete and ExecUpdate without a condition
 	insertColumns []string
 	insertRows    [][]any
 	returningCols []string
@@ -652,8 +653,8 @@ func (qb *QueryBuilder) buildDelete() (string, []any) {
 
 // Delete executes a DELETE FROM ... WHERE ... and returns rows affected
 func (qb *QueryBuilder) Delete(ctx context.Context) (int64, error) {
-	if qb.err != nil {
-		return 0, qb.err
+	if err := qb.checkWrite(); err != nil {
+		return 0, err
 	}
 	query, args := qb.buildDelete()
 	return qb.run(ctx, query, args)
@@ -663,6 +664,21 @@ func (qb *QueryBuilder) Delete(ctx context.Context) (int64, error) {
 func (qb *QueryBuilder) HardDelete() *QueryBuilder {
 	qb.deleteHard = true
 	return qb
+}
+
+// AllRows lets Delete and ExecUpdate run without a condition. Without it they return an error then,
+// because a forgotten Where would change the whole table.
+func (qb *QueryBuilder) AllRows() *QueryBuilder {
+	qb.allRows = true
+	return qb
+}
+
+// checkWrite returns the error of a Delete or ExecUpdate that must not run
+func (qb *QueryBuilder) checkWrite() error {
+	if qb.err == nil && !qb.allRows && len(qb.wheres) == 0 {
+		return &ORMError{Code: ErrCodeValidation, Message: "no condition: add Where, or AllRows to change every row of " + qb.table}
+	}
+	return qb.err
 }
 
 // Exec executes a raw statement
@@ -792,8 +808,8 @@ func (qb *QueryBuilder) buildUpdate() (string, []any) {
 
 // ExecUpdate runs the update. With Returning, dest must be *[]map[string]any.
 func (qb *QueryBuilder) ExecUpdate(ctx context.Context, dest any) (int64, error) {
-	if qb.err != nil {
-		return 0, qb.err
+	if err := qb.checkWrite(); err != nil {
+		return 0, err
 	}
 	if qb.op != "update" {
 		return 0, errors.New("not an update operation")

@@ -1,6 +1,7 @@
 package norm
 
 import (
+	"cmp"
 	"context"
 	"reflect"
 	"testing"
@@ -18,12 +19,13 @@ type fakeExec struct {
 	fields   []string
 	err      error
 	delay    time.Duration
+	tag      string // result of Exec, one row by default
 }
 
 func (f *fakeExec) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.lastSQL, f.lastArgs = sql, args
 	time.Sleep(f.delay)
-	return pgconn.CommandTag{}, f.err
+	return pgconn.NewCommandTag(cmp.Or(f.tag, "UPDATE 1")), f.err
 }
 func (f *fakeExec) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	f.lastSQL, f.lastArgs = sql, args

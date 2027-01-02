@@ -30,7 +30,8 @@ type migrationFile struct{ path, sql string }
 
 func (f migrationFile) isEmpty() bool { return strings.TrimSpace(f.sql) == "" }
 
-// MigrateUpDir applies pending .up.sql migrations from dir in ascending version order
+// MigrateUpDir applies pending .up.sql migrations from dir in ascending version order. It is an error
+// if the file of an applied version has changed.
 func (m *Migrator) MigrateUpDir(ctx context.Context, dir string) error {
 	if dir == "" {
 		return errors.New("empty dir")
@@ -40,12 +41,15 @@ func (m *Migrator) MigrateUpDir(ctx context.Context, dir string) error {
 		return err
 	}
 	return m.locked(ctx, func(tx pgx.Tx) error {
-		applied, err := appliedVersions(ctx, tx)
+		applied, err := appliedChecksums(ctx, tx)
 		if err != nil {
 			return err
 		}
 		for _, p := range pairs {
-			if slices.Contains(applied, p.version) {
+			if checksum, ok := applied[p.version]; ok {
+				if checksum != "" && checksum != computeChecksum(p.up.sql) {
+					return fmt.Errorf("version %d is applied, but not with the content of %s: the file was changed afterwards, or the version belongs to another migration", p.version, p.up.path)
+				}
 				continue
 			}
 			if p.up.isEmpty() {

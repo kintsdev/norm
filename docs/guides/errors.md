@@ -5,7 +5,7 @@ Norm wraps failures into `ORMError` with a high-level `Code`, a human `Message`,
 Error codes and typical sources:
 
 - ErrCodeConnection: connection issues, circuit breaker open
-- ErrCodeNotFound: no rows for `First`/`Last`, repository `GetByID`/`FindOne`
+- ErrCodeNotFound: no rows for `First`/`Last`, no row with the id in a repository method
 - ErrCodeDuplicate: unique constraint violations (PG 23505)
 - ErrCodeConstraint: FK/check/not-null/restrict/exclusion violations (PG 23503/23514/23502/23001/23P01)
 - ErrCodeTransaction: serialization failures (PG 40001), context canceled, tx errors
@@ -68,10 +68,13 @@ NotFound behavior:
 
 - `QueryBuilder.First/Last` returns `ErrCodeNotFound` when no rows.
 - Repository `GetByID/FindOne` returns `ErrCodeNotFound` when not found.
+- Repository `Update`, `UpdatePartial`, `Delete`, `SoftDelete` and `Restore` return `ErrCodeNotFound` when no row has the id, and then skip their `After...` hook. `Update` of a model with a `version` column returns `ErrCodeTransaction` instead, because it cannot tell a missing row from a changed one.
+- Methods for many rows, such as `SoftDeleteAll`, `PurgeTrashed` and the builder's `Delete` and `ExecUpdate`, return the number of rows, which may be 0.
 
 Validation errors examples:
 
 - `Last` without `OrderBy`
+- `Delete` or `ExecUpdate` without a condition or `AllRows`
 - `Exec` called without prior `Raw`
 - Wrong dest type for `Find` (expecting a pointer to a slice of structs or maps) or for `ExecInsert/ExecUpdate` with RETURNING (expecting `*[]map[string]any`); reported before the statement runs
 

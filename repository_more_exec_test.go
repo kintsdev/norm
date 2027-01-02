@@ -6,8 +6,6 @@ import (
 	"reflect"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type repUser struct {
@@ -91,14 +89,6 @@ func TestRepository_CreateCopyFrom_UnsupportedExecutor(t *testing.T) {
 	}
 }
 
-// rowExec records like fakeExec but reports one affected row
-type rowExec struct{ fakeExec }
-
-func (r *rowExec) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	_, _ = r.fakeExec.Exec(ctx, sql, args...)
-	return pgconn.NewCommandTag("UPDATE 1"), nil
-}
-
 type hookedDoc struct {
 	ID       int64  `db:"id" norm:"primary_key,auto_increment"`
 	Name     string `db:"name"`
@@ -120,7 +110,7 @@ func TestRepository_Update_VersionedModel(t *testing.T) {
 	kn := &KintsNorm{auditHook: AuditHookFunc(func(_ context.Context, e AuditEntry) { audits = append(audits, e) })}
 	doc := &hookedDoc{ID: 1, Name: "a", Revision: 3, Note: "n"}
 
-	ok := &rowExec{}
+	ok := &fakeExec{}
 	if err := (&repo[hookedDoc]{kn: kn, exec: ok}).Update(ctx, doc); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +122,7 @@ func TestRepository_Update_VersionedModel(t *testing.T) {
 	}
 
 	// no row matched: a lock conflict, which is audited as a failure and runs no hook
-	err := (&repo[hookedDoc]{kn: kn, exec: &fakeExec{}}).Update(ctx, doc)
+	err := (&repo[hookedDoc]{kn: kn, exec: &fakeExec{tag: "UPDATE 0"}}).Update(ctx, doc)
 	var oe *ORMError
 	if !errors.As(err, &oe) || oe.Code != ErrCodeTransaction {
 		t.Errorf("got %v, want a lock conflict", err)

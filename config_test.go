@@ -9,10 +9,18 @@ import (
 )
 
 func TestConnString_Defaults(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
 	c := &Config{Database: "postgres", Username: "u", Password: "p", ApplicationName: "app"}
 	s := c.ConnString()
-	if !strings.Contains(s, "host=localhost") || !strings.Contains(s, "port=5432") || !strings.Contains(s, "sslmode=disable") {
+	if !strings.Contains(s, "host=localhost") || !strings.Contains(s, "port=5432") {
 		t.Fatalf("defaults missing: %s", s)
+	}
+	got, err := pgx.ParseConfig(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TLSConfig == nil || len(got.Fallbacks) != 1 || got.Fallbacks[0].TLSConfig != nil {
+		t.Errorf("want TLS first and then a plain connection, got %+v", got)
 	}
 }
 

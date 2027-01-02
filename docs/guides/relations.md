@@ -14,4 +14,6 @@ _ = norm.EagerLoadMany(ctx, db, parents, func(u *User) any { return u.ID }, "use
 ps, _ := norm.LazyLoadMany[Profile](ctx, db, userID, "user_id")
 ```
 
+Both leave out soft-deleted children. To get them, too, query them yourself: `norm.NewRepository[Profile](db).WithTrashed().Find(ctx, norm.Eq("user_id", userID))`.
+
 

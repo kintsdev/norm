@@ -65,6 +65,11 @@ func quoteIdent(id string) string {
 
 func parseModel(model any) modelInfo {
 	t := core.Deref(reflect.TypeOf(model))
+	if v := reflect.ValueOf(model); v.Kind() == reflect.Struct { // methods may have a pointer receiver
+		p := reflect.New(t)
+		p.Elem().Set(v)
+		model = p.Interface()
+	}
 	mi := modelInfo{TableName: core.DefaultTableName(t)}
 	// Allow model to override table name
 	if tn, ok := model.(TableNamer); ok {

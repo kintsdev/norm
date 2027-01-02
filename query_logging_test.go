@@ -52,7 +52,7 @@ func TestEveryStatementIsObserved(t *testing.T) {
 			return err
 		},
 		"exec update": func(qb *QueryBuilder) error {
-			_, err := qb.Set("a = ?", "secret").ExecUpdate(ctx, nil)
+			_, err := qb.AllRows().Set("a = ?", "secret").ExecUpdate(ctx, nil)
 			return err
 		},
 		"query insert": func(qb *QueryBuilder) error {
@@ -60,7 +60,7 @@ func TestEveryStatementIsObserved(t *testing.T) {
 			return err
 		},
 		"query update": func(qb *QueryBuilder) error {
-			_, err := qb.Set("a = ?", "secret").Returning("a").ExecUpdate(ctx, out)
+			_, err := qb.AllRows().Set("a = ?", "secret").Returning("a").ExecUpdate(ctx, out)
 			return err
 		},
 		"query repository create": func(qb *QueryBuilder) error { return notes(qb).Create(ctx, &note{Text: "secret"}) },

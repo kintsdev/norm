@@ -48,3 +48,33 @@ func TestQueryBuilder_Delete_SQL(t *testing.T) {
 		t.Fatalf("hard delete sql: %s", ex.lastSQL)
 	}
 }
+
+func TestWritesNeedACondition(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{}
+	table := func() *QueryBuilder { return (&QueryBuilder{kn: &KintsNorm{}, exec: ex}).Table("users") }
+	writes := map[string]struct {
+		qb  func() *QueryBuilder
+		run func(*QueryBuilder) (int64, error)
+		sql string
+	}{
+		"soft delete": {table, func(qb *QueryBuilder) (int64, error) { return qb.Delete(ctx) },
+			`UPDATE users SET deleted_at = NOW() WHERE deleted_at IS NULL`},
+		"hard delete": {func() *QueryBuilder { return table().HardDelete() }, func(qb *QueryBuilder) (int64, error) { return qb.Delete(ctx) },
+			`DELETE FROM users`},
+		"update": {func() *QueryBuilder { return table().Set("a = ?", 1) }, func(qb *QueryBuilder) (int64, error) { return qb.ExecUpdate(ctx, nil) },
+			`UPDATE users SET a = $1`},
+	}
+	for name, w := range writes {
+		ex.lastSQL = ""
+		for _, qb := range []*QueryBuilder{w.qb(), w.qb().After("id", 5)} { // these writes ignore After
+			var oe *ORMError
+			if _, err := w.run(qb); !errors.As(err, &oe) || oe.Code != ErrCodeValidation || ex.lastSQL != "" {
+				t.Errorf("%s: err %v, executed %q", name, err, ex.lastSQL)
+			}
+		}
+		if _, err := w.run(w.qb().AllRows()); err != nil || ex.lastSQL != w.sql {
+			t.Errorf("%s of all rows: err %v\ngot  %s\nwant %s", name, err, ex.lastSQL, w.sql)
+		}
+	}
+}

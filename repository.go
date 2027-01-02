@@ -113,11 +113,23 @@ func (r *repo[T]) run(ctx context.Context, query string, args []any) (int64, err
 }
 
 // write runs a statement and audits its outcome
-func (r *repo[T]) write(ctx context.Context, action AuditAction, id, entity any, query string, args ...any) (int64, error) {
-	n, err := r.run(ctx, query, args)
-	r.audit(ctx, action, id, entity, query, err)
+func (r *repo[T]) write(ctx context.Context, action AuditAction, query string) (int64, error) {
+	n, err := r.run(ctx, query, nil)
+	r.audit(ctx, action, nil, nil, query, err)
 	return n, err
 }
+
+// writeByID is write for a statement that changes the row with an id. It is an error if there is none.
+func (r *repo[T]) writeByID(ctx context.Context, action AuditAction, id any, query string, args ...any) error {
+	n, err := r.run(ctx, query, args)
+	if err == nil && n == 0 {
+		err = errNotFound()
+	}
+	r.audit(ctx, action, id, nil, query, err)
+	return err
+}
+
+func errNotFound() error { return &ORMError{Code: ErrCodeNotFound, Message: "not found"} }
 
 // Create inserts an entity and sets the fields that the database filled in: an auto_increment key,
 // and default: fields that were zero.
@@ -396,8 +408,11 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 	}
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", r.tableName(), strings.Join(sets, ", "), strings.Join(where, " AND "))
 	affected, err := r.run(ctx, query, args)
-	if err == nil && m.VersionColumn != "" && affected == 0 {
-		err = &ORMError{Code: ErrCodeTransaction, Message: "optimistic lock conflict"}
+	if err == nil && affected == 0 {
+		err = errNotFound()
+		if m.VersionColumn != "" {
+			err = &ORMError{Code: ErrCodeTransaction, Message: "optimistic lock conflict"}
+		}
 	}
 	r.audit(ctx, AuditActionUpdate, id, entity, query, err)
 	if err != nil {
@@ -440,8 +455,7 @@ func (r *repo[T]) UpdatePartial(ctx context.Context, id any, fields map[string]a
 	}
 	args = append(args, id)
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = $%d", r.tableName(), strings.Join(sets, ", "), idColumn(m), len(args))
-	_, err = r.write(ctx, AuditActionUpdate, id, nil, query, args...)
-	return err
+	return r.writeByID(ctx, AuditActionUpdate, id, query, args...)
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id any) error {
@@ -457,7 +471,7 @@ func (r *repo[T]) Delete(ctx context.Context, id any) error {
 		}
 	}
 	query := fmt.Sprintf("DELETE FROM %s WHERE %s = $1", r.tableName(), idColumn(m))
-	if _, err := r.write(ctx, AuditActionDelete, id, nil, query, id); err != nil {
+	if err := r.writeByID(ctx, AuditActionDelete, id, query, id); err != nil {
 		return err
 	}
 	if ad, ok := model.(AfterDelete); ok {
@@ -478,7 +492,7 @@ func (r *repo[T]) SoftDelete(ctx context.Context, id any) error {
 		}
 	}
 	query := fmt.Sprintf("UPDATE %s SET deleted_at = NOW() WHERE %s = $1", r.tableName(), idColumn(m))
-	if _, err := r.write(ctx, AuditActionSoftDelete, id, nil, query, id); err != nil {
+	if err := r.writeByID(ctx, AuditActionSoftDelete, id, query, id); err != nil {
 		return err
 	}
 	if asd, ok := model.(AfterSoftDelete); ok {
@@ -492,7 +506,7 @@ func (r *repo[T]) SoftDeleteAll(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	query := fmt.Sprintf("UPDATE %s SET deleted_at = NOW() WHERE deleted_at IS NULL", r.tableName())
-	return r.write(ctx, AuditActionSoftDelete, nil, nil, query)
+	return r.write(ctx, AuditActionSoftDelete, query)
 }
 
 func (r *repo[T]) Restore(ctx context.Context, id any) error {
@@ -507,7 +521,7 @@ func (r *repo[T]) Restore(ctx context.Context, id any) error {
 		}
 	}
 	query := fmt.Sprintf("UPDATE %s SET deleted_at = NULL WHERE %s = $1", r.tableName(), idColumn(m))
-	if _, err := r.write(ctx, AuditActionRestore, id, nil, query, id); err != nil {
+	if err := r.writeByID(ctx, AuditActionRestore, id, query, id); err != nil {
 		return err
 	}
 	if ar, ok := model.(AfterRestore); ok {
@@ -527,7 +541,7 @@ func (r *repo[T]) PurgeTrashed(ctx context.Context) (int64, error) {
 		}
 	}
 	query := fmt.Sprintf("DELETE FROM %s WHERE deleted_at IS NOT NULL", r.tableName())
-	affected, err := r.write(ctx, AuditActionPurge, nil, nil, query)
+	affected, err := r.write(ctx, AuditActionPurge, query)
 	if err != nil {
 		return 0, err
 	}
@@ -574,7 +588,7 @@ func (r *repo[T]) FindOne(ctx context.Context, conditions ...Condition) (*T, err
 		return nil, err
 	}
 	if len(rows) == 0 {
-		return nil, &ORMError{Code: ErrCodeNotFound, Message: "not found"}
+		return nil, errNotFound()
 	}
 	return rows[0], nil
 }

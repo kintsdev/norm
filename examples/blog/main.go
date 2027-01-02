@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
@@ -410,6 +411,10 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	if err == nil {
 		w.WriteHeader(status)
 		return
+	}
+	var oe *norm.ORMError
+	if errors.As(err, &oe) && oe.Code == norm.ErrCodeNotFound {
+		status = http.StatusNotFound
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(errorResponse{Error: err.Error()})

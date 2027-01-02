@@ -76,6 +76,19 @@ func appliedVersions(ctx context.Context, tx pgx.Tx) ([]int64, error) {
 	return pgx.CollectRows(rows, pgx.RowTo[int64])
 }
 
+// appliedChecksums returns the recorded checksums by version, empty where none was kept
+func appliedChecksums(ctx context.Context, tx pgx.Tx) (map[int64]string, error) {
+	rows, err := tx.Query(ctx, `SELECT version, COALESCE(checksum, '') FROM schema_migrations`)
+	if err != nil {
+		return nil, err
+	}
+	checksums := map[int64]string{}
+	var version int64
+	var checksum string
+	_, err = pgx.ForEachRow(rows, []any{&version, &checksum}, func() error { checksums[version] = checksum; return nil })
+	return checksums, err
+}
+
 // recordVersion marks a migration as applied; the checksum of source is kept with it
 func recordVersion(ctx context.Context, tx pgx.Tx, version int64, source string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, version, computeChecksum(source))
@@ -306,8 +319,9 @@ func recordPlan(ctx context.Context, tx pgx.Tx, stmts []string) error {
 	return err
 }
 
+// computeChecksum ignores the kind of line endings, which git may change
 func computeChecksum(s string) string {
-	sum := sha256.Sum256([]byte(s))
+	sum := sha256.Sum256([]byte(strings.ReplaceAll(s, "\r\n", "\n")))
 	return hex.EncodeToString(sum[:])
 }
 

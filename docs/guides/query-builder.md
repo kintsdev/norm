@@ -51,6 +51,12 @@ _, _ = db.Query().Table("users").Set("username = ?", "u2").Where("email = ?", "u
 _, _ = db.Query().Table("profiles").Where("user_id = ?", 1).HardDelete().Delete(ctx)
 ```
 
+`Delete` and `ExecUpdate` without a condition return an error, because a forgotten `Where` would change the whole table. Say so if you mean it:
+
+```go
+_, _ = db.Query().Table("sessions").AllRows().HardDelete().Delete(ctx)
+```
+
 Keyset pagination helpers:
 
 ```go
