@@ -77,6 +77,7 @@ type variant struct {
 	getByID       func(ctx context.Context, id int64) (email string, err error)
 	find          func(ctx context.Context, limit int) (rows int, err error)
 	findPage      func(ctx context.Context, limit, offset int) (rows int, total int64, err error)
+	findAfter     func(ctx context.Context, id int64, limit int) (rows int, last int64, err error)
 	insert        func(ctx context.Context, key string) error
 	insertTx      func(ctx context.Context, key string) error
 	update        func(ctx context.Context, id int64) (next func() error, err error)
@@ -139,6 +140,13 @@ func pgxVariant(pool *pgxpool.Pool) variant {
 			}
 			users, err := collect(ctx, pool, userFields, "SELECT "+userColumns+" FROM users WHERE deleted_at IS NULL ORDER BY id DESC LIMIT $1 OFFSET $2", limit, offset)
 			return len(users), total, err
+		},
+		findAfter: func(ctx context.Context, id int64, limit int) (int, int64, error) {
+			users, err := collect(ctx, pool, userFields, "SELECT "+userColumns+" FROM users WHERE id > $1 AND deleted_at IS NULL ORDER BY id LIMIT $2", id, limit)
+			if err != nil || len(users) == 0 {
+				return 0, 0, err
+			}
+			return len(users), users[len(users)-1].ID, nil
 		},
 		insert: func(ctx context.Context, key string) error {
 			_, err := pool.Exec(ctx, insertSQL, key, key, "pw", true)
@@ -229,6 +237,13 @@ func normVariant(kn *norm.KintsNorm) variant {
 			page, err := repo.FindPage(ctx, norm.PageRequest{Limit: limit, Offset: offset, OrderBy: "id DESC"})
 			return len(page.Items), page.Total, err
 		},
+		findAfter: func(ctx context.Context, id int64, limit int) (int, int64, error) {
+			var users []User
+			if err := kn.Model(&User{}).OrderBy("id").After("id", id).Limit(limit).Find(ctx, &users); err != nil || len(users) == 0 {
+				return 0, 0, err
+			}
+			return len(users), users[len(users)-1].ID, nil
+		},
 		insert: func(ctx context.Context, key string) error { return repo.Create(ctx, newUser(key)) },
 		insertTx: func(ctx context.Context, key string) error {
 			return kn.Tx().WithTransaction(ctx, func(tx norm.Transaction) error {
@@ -294,6 +309,13 @@ func gormVariant(name string, db *gorm.DB) variant {
 			var users []gormUser
 			err := db.WithContext(ctx).Order("id DESC").Limit(limit).Offset(offset).Find(&users).Error
 			return len(users), total, err
+		},
+		findAfter: func(ctx context.Context, id int64, limit int) (int, int64, error) {
+			var users []gormUser
+			if err := db.WithContext(ctx).Where("id > ?", id).Order("id").Limit(limit).Find(&users).Error; err != nil || len(users) == 0 {
+				return 0, 0, err
+			}
+			return len(users), users[len(users)-1].ID, nil
 		},
 		insert: func(ctx context.Context, key string) error {
 			return db.WithContext(ctx).Create(newUser(key)).Error

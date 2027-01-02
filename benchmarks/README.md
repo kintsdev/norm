@@ -80,6 +80,40 @@ Medians; lower is better everywhere. The last two columns compare GORM with norm
 
 Measured on 2027-01-02: Apple M3, PostgreSQL 18.2 in Docker (6 CPUs), client in the same container over a unix socket, Go 1.27.5, pgx 5.14.1, GORM 1.31.2. At least 16 rounds per benchmark.
 
+## 10 million rows
+
+The same libraries on a `users` table of 10 million rows with five indexes, which fits into the cache of PostgreSQL. Operations by id use random ids.
+
+| Operation | pgx | norm | gorm | gorm-tuned |
+| --- | ---: | ---: | ---: | ---: |
+| Get by ID | 23.4 µs | 23.9 µs | 31.0 µs | 30.9 µs |
+| 100 rows after an id (`After`) | 92.7 µs | 72.9 µs | 243 µs | 241 µs |
+| Page of 25 + COUNT | 158 ms | 164 ms | 168 ms | 173 ms |
+| Insert | 26.6 µs | 28.6 µs | 59.8 µs | 34.2 µs |
+| Update one column | 29.1 µs | 28.6 µs | 59.8 µs | 32.9 µs |
+| Find 1 million rows at once | 392 ms | 270 ms | 1.2 s | 1.2 s |
+| Read all 10 million, 10,000 per query | 3.8 s | 2.7 s | 13.3 s | 13.2 s |
+
+| Allocations and memory | pgx | norm | gorm | gorm-tuned |
+| --- | ---: | ---: | ---: | ---: |
+| 100 rows after an id (`After`) | 327, 42.9 KiB | 40, 18.9 KiB | 2,005, 95.0 KiB | 2,007, 95.0 KiB |
+| Find 1 million rows at once | 3.0 M, 761 MiB | 23,621, 161 MiB | 19.0 M, 1.3 GiB | 19.0 M, 1.3 GiB |
+| Read all 10 million, 10,000 per query | 30.0 M, 5.2 GiB | 294,256, 1.6 GiB | 190.2 M, 10.2 GiB | 190.2 M, 10.2 GiB |
+
+| Write 10 million posts, 10,000 per call | Time | Rows per second | Memory | Allocations |
+| --- | ---: | ---: | ---: | ---: |
+| pgx `CopyFrom` | 12.4 s | 809,598 | 1.3 GiB | 30.1 M |
+| norm `CreateCopyFrom` | 12.1 s | 826,782 | 1.2 GiB | 20.1 M |
+| norm `CreateBatch` | 18.9 s | 529,600 | 5.2 GiB | 21.8 M |
+| gorm `CreateInBatches(1000)` | 26.5 s | 377,952 | 8.7 GiB | 100.1 M |
+
+- Single-row operations take about as long as with 1,000 rows, because an index finds the row in both cases.
+- A page with a COUNT takes as long as PostgreSQL needs to count 10 million rows, whatever the library. Keyset pagination with `After` does not count, and is about 2,000 times faster here.
+- Memory is the sum of all allocations. Reading in pages needs only one page at a time.
+- Posts have three indexes, and maintaining them is most of the work: without them PostgreSQL takes 2.5 s for the same `COPY`. Only `CreateBatch` and `CreateInBatches` set the generated IDs.
+
+Medians of 12 rounds for the update, 6 for the other fast operations, 4 for the page and the million rows, and 3 for reading and writing everything.
+
 ## Reading the numbers
 
 - There is almost no network latency here, so library overhead is at its most visible. Over a real network, round trips dominate: most single-query differences shrink, while default GORM writes get worse, because `BEGIN` and `COMMIT` add two round trips.
@@ -107,6 +141,13 @@ GOOS=linux GOARCH=$(go env GOARCH) CGO_ENABLED=0 go test -c -o /tmp/norm-bench .
 docker cp /tmp/norm-bench kints-pg:/tmp/norm-bench
 docker exec -e BENCH_DSN="host=/var/run/postgresql user=postgres password=postgres dbname=norm_bench sslmode=disable synchronous_commit=off" \
   kints-pg /tmp/norm-bench -test.run='^$' -test.bench=. -test.benchtime=150ms -test.count=8
+```
+
+The benchmarks with 10 million rows only run with `BENCH_LARGE_ROWS`. The first one fills the table, which takes over a minute, and the others reuse it. They need about 6 GB of disk, and the results above a PostgreSQL with `shared_buffers=4GB`, `max_wal_size=6GB`, `checkpoint_timeout=1h` and `autovacuum=off`:
+
+```bash
+docker exec -e BENCH_LARGE_ROWS=10000000 -e BENCH_DSN="host=/var/run/postgresql user=postgres password=postgres dbname=norm_bench sslmode=disable synchronous_commit=off" \
+  kints-pg /tmp/norm-bench -test.run='^$' -test.bench=Large -test.benchtime=1x -test.timeout=30m
 ```
 
 On Linux with a local PostgreSQL, create `norm_bench` and run `go test -run='^$' -bench=. -count=8`.
