@@ -13,4 +13,6 @@ _ = repo.Update(ctx, u1)
 if err := repo.Update(ctx, u2); err != nil { /* conflict */ }
 ```
 
-`UpdatePartial` increments the version as well, so an `Update` of an entity read before it is a conflict, too. The version of the entity in memory does not change: read it again before the next `Update`.
+`UpdatePartial` increments the version as well, so an `Update` of an entity read before it is a conflict, too.
+
+A successful `Update` also increments the version of the entity in memory, before `AfterUpdate` runs, so you can change and update it again. Do not increment it yourself: the next `Update` would be a conflict. Read the entity again after a conflict, after an `UpdatePartial`, and when the transaction of the `Update` was rolled back: then its version is not the one in the database.

@@ -257,16 +257,20 @@ func TestUpdateRunsHookAndSkipsIgnoredFields(t *testing.T) {
 	if err := repo.Update(ctx, item); err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if item.updated != 1 {
-		t.Errorf("AfterUpdate ran %d times, want 1", item.updated)
+	stale := *item
+	if err := repo.Update(ctx, item); err != nil { // the entity has the new version
+		t.Fatalf("second update: %v", err)
+	}
+	if item.updated != 2 || item.Revision != 2 {
+		t.Errorf("AfterUpdate ran %d times and the version is %d, want 2 and 2", item.updated, item.Revision)
 	}
 	// the version moved on, so the stale entity conflicts and the hook must not run again
 	var oe *kintsnorm.ORMError
-	if err := repo.Update(ctx, item); !errors.As(err, &oe) || oe.Code != kintsnorm.ErrCodeTransaction {
+	if err := repo.Update(ctx, &stale); !errors.As(err, &oe) || oe.Code != kintsnorm.ErrCodeTransaction {
 		t.Errorf("stale update: got %v, want a lock conflict", err)
 	}
-	if item.updated != 1 {
-		t.Errorf("AfterUpdate ran on a conflict")
+	if stale.updated != 1 || stale.Revision != 1 {
+		t.Errorf("a conflict changed the entity: %+v", stale)
 	}
 	n, err := kn.Query().Table("hooked_items").UpdateStructByPK(ctx, &HookedItem{ID: 1, Name: "c", Revision: 5, Note: "n"}, "id")
 	if err != nil || n != 1 {
@@ -276,4 +280,50 @@ func TestUpdateRunsHookAndSkipsIgnoredFields(t *testing.T) {
 	if err != nil || got.Name != "c" || got.Revision != 5 {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
+}
+
+type tenantNote struct {
+	TenantID  int64      `db:"tenant_id" norm:"primary_key:pk"`
+	ID        int64      `db:"id" norm:"primary_key:pk"`
+	Text      string     `db:"text"`
+	DeletedAt *time.Time `db:"deleted_at"`
+}
+
+// The same id exists for two tenants, and every method must only reach the one it names.
+func TestCompositeKeySelectsOneRow(t *testing.T) {
+	db := connect(t, freshDatabase(t))
+	ctx := testCtx(t)
+	if err := db.AutoMigrate(&tenantNote{}); err != nil {
+		t.Fatal(err)
+	}
+	repo := kintsnorm.NewRepository[tenantNote](db)
+	if err := repo.CreateBatch(ctx, []*tenantNote{{TenantID: 1, ID: 5, Text: "one"}, {TenantID: 2, ID: 5, Text: "two"}}); err != nil {
+		t.Fatal(err)
+	}
+	state := func() []string {
+		return names(t, db, `SELECT tenant_id || ' ' || text || CASE WHEN deleted_at IS NULL THEN '' ELSE ' deleted' END FROM tenant_notes`)
+	}
+	id := map[string]any{"tenant_id": 2, "id": 5}
+	if note, err := repo.GetByID(ctx, id); err != nil || note.Text != "two" {
+		t.Errorf("got %+v, err %v", note, err)
+	}
+	if err := repo.UpdatePartial(ctx, id, map[string]any{"text": "zwei"}); err != nil {
+		t.Error(err)
+	}
+	wantNames(t, state(), "1 one", "2 zwei")
+	if err := repo.SoftDelete(ctx, id); err != nil {
+		t.Error(err)
+	}
+	wantNames(t, state(), "1 one", "2 zwei deleted")
+	if err := repo.Restore(ctx, id); err != nil {
+		t.Error(err)
+	}
+	wantNames(t, state(), "1 one", "2 zwei")
+	wantCode(t, repo.Delete(ctx, 5), kintsnorm.ErrCodeValidation)
+	wantNames(t, state(), "1 one", "2 zwei")
+	if err := repo.Delete(ctx, id); err != nil {
+		t.Error(err)
+	}
+	wantNames(t, state(), "1 one")
+	wantCode(t, repo.Delete(ctx, id), kintsnorm.ErrCodeNotFound)
 }

@@ -42,7 +42,15 @@ _, _ = repo.CreateCopyFrom(ctx, []*User{{Email: "b@x", Username: "b", Password: 
 
 The table is the one `AutoMigrate` creates: the result of the model's `TableName()` method, or else the plural of the struct name in snake case.
 
-Methods that take an id compare it with the column tagged `primary_key`. With a composite key they use `id`; `Update` uses all key columns.
+Methods that take an id compare it with the column tagged `primary_key`. For a model with a composite key, the id is a map with the value of every key column; anything else is an error:
+
+```go
+note, err := notes.GetByID(ctx, map[string]any{"tenant_id": 1, "id": 5})
+```
+
+The hooks and the audit log get the same map as the id.
+
+`Update` increments the `version` column and the field of the entity, so you can update the same entity again. See [Optimistic Locking](../recipes/optimistic-locking.md).
 
 `UpdatePartial` sets `on_update:now()` columns and increments the `version` column, like `Update`.
 

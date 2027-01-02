@@ -96,10 +96,12 @@ type hookedDoc struct {
 	Note     string `db:"note" norm:"-"`
 
 	updated int
+	seen    int64 // version in AfterUpdate
 }
 
 func (d *hookedDoc) AfterUpdate(context.Context) error {
 	d.updated++
+	d.seen = d.Revision
 	return nil
 }
 
@@ -116,6 +118,9 @@ func TestRepository_Update_VersionedModel(t *testing.T) {
 	}
 	if ok.lastSQL != want || !reflect.DeepEqual(ok.lastArgs, []any{"a", int64(1), int64(3)}) {
 		t.Errorf("got  %s %v\nwant %s", ok.lastSQL, ok.lastArgs, want)
+	}
+	if doc.Revision != 4 || doc.seen != 4 {
+		t.Errorf("version %d, in the hook %d, want the new one: 4", doc.Revision, doc.seen)
 	}
 	if doc.updated != 1 || len(audits) != 1 || audits[0].Err != nil {
 		t.Errorf("hook ran %d times, audits %+v, want one of each without an error", doc.updated, audits)

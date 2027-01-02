@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ type tenantItem struct {
 	TenantID int64  `db:"tenant_id" norm:"primary_key:pk"`
 	ID       int64  `db:"id" norm:"primary_key:pk"`
 	Name     string `db:"name"`
+	Deleted  *int64 `db:"deleted_at"`
 }
 
 func TestRepository_SQLFollowsTheModel(t *testing.T) {
@@ -33,6 +35,7 @@ func TestRepository_SQLFollowsTheModel(t *testing.T) {
 	ex := &fakeExec{}
 	accounts := NewRepositoryWithExecutor[account](&KintsNorm{}, ex)
 	items := NewRepositoryWithExecutor[tenantItem](&KintsNorm{}, ex)
+	itemID := map[string]any{"id": 2, "tenant_id": 1}
 	entity := &account{Code: "a", Name: "n"}
 	tests := []struct {
 		name string
@@ -61,7 +64,17 @@ func TestRepository_SQLFollowsTheModel(t *testing.T) {
 			`SELECT 1 FROM "Accounts" WHERE name = $1 AND deleted_at IS NOT NULL LIMIT 1`, []any{"n"}},
 		{"Count", func() error { _, err := accounts.WithTrashed().Count(ctx); return err }, `SELECT COUNT(*) FROM "Accounts"`, []any{}},
 		{"Update with a composite key", func() error { return items.Update(ctx, &tenantItem{TenantID: 1, ID: 2, Name: "n"}) },
-			`UPDATE tenant_items SET "name" = $1 WHERE "tenant_id" = $2 AND "id" = $3`, []any{"n", int64(1), int64(2)}},
+			`UPDATE tenant_items SET "name" = $1, "deleted_at" = $2 WHERE "tenant_id" = $3 AND "id" = $4`, []any{"n", (*int64)(nil), int64(1), int64(2)}},
+		{"GetByID with a composite key", func() error { _, err := items.GetByID(ctx, itemID); return err },
+			`SELECT * FROM tenant_items WHERE "tenant_id" = $1 AND "id" = $2 AND deleted_at IS NULL LIMIT 1`, []any{1, 2}},
+		{"UpdatePartial with a composite key", func() error { return items.UpdatePartial(ctx, itemID, map[string]any{"name": "n"}) },
+			`UPDATE tenant_items SET "name" = $1 WHERE "tenant_id" = $2 AND "id" = $3`, []any{"n", 1, 2}},
+		{"Delete with a composite key", func() error { return items.Delete(ctx, itemID) },
+			`DELETE FROM tenant_items WHERE "tenant_id" = $1 AND "id" = $2`, []any{1, 2}},
+		{"SoftDelete with a composite key", func() error { return items.SoftDelete(ctx, itemID) },
+			`UPDATE tenant_items SET deleted_at = NOW() WHERE "tenant_id" = $1 AND "id" = $2`, []any{1, 2}},
+		{"Restore with a composite key", func() error { return items.Restore(ctx, itemID) },
+			`UPDATE tenant_items SET deleted_at = NULL WHERE "tenant_id" = $1 AND "id" = $2`, []any{1, 2}},
 		{"Model", func() error {
 			return (&QueryBuilder{kn: &KintsNorm{}, exec: ex}).Model(account{}).Find(ctx, &[]account{})
 		}, `SELECT * FROM "Accounts" WHERE deleted_at IS NULL`, []any{}},
@@ -80,6 +93,9 @@ func TestRepository_SQLFollowsTheModel(t *testing.T) {
 	}
 }
 
+// second drops the first of two results
+func second(_ any, err error) error { return err }
+
 func TestUnusableModelsAreErrors(t *testing.T) {
 	ctx := context.Background()
 	ex := &fakeExec{}
@@ -88,7 +104,6 @@ func TestUnusableModelsAreErrors(t *testing.T) {
 	users := NewRepositoryWithExecutor[rUser](kn, ex)
 	qb := func() *QueryBuilder { return (&QueryBuilder{kn: kn, exec: ex}).Table("t") }
 	entity := map[string]any{"a": 1}
-	second := func(_ any, err error) error { return err }
 	for name, err := range map[string]error{
 		"map Create":         maps.Create(ctx, &entity),
 		"map CreateBatch":    maps.CreateBatch(ctx, []*map[string]any{&entity}),
@@ -128,6 +143,70 @@ func TestUnusableModelsAreErrors(t *testing.T) {
 	}
 	if ex.lastSQL != "" {
 		t.Errorf("executed %s", ex.lastSQL)
+	}
+}
+
+// A part of a composite key must never be enough: it would reach the rows of others.
+func TestCompositeKeyNeedsEveryColumn(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{}
+	items := NewRepositoryWithExecutor[tenantItem](&KintsNorm{}, ex)
+	for _, id := range []any{
+		nil, 2, []any{1, 2}, map[string]any{}, map[string]any{"id": 2}, map[string]any{"id": 2, "tenant": 1},
+		map[string]any{"id": 2, "tenant_id": 1, "name": "n"},
+	} {
+		for name, err := range map[string]error{
+			"GetByID":       second(items.GetByID(ctx, id)),
+			"UpdatePartial": items.UpdatePartial(ctx, id, map[string]any{"name": "n"}),
+			"Delete":        items.Delete(ctx, id),
+			"SoftDelete":    items.SoftDelete(ctx, id),
+			"Restore":       items.Restore(ctx, id),
+		} {
+			var oe *ORMError
+			if !errors.As(err, &oe) || oe.Code != ErrCodeValidation || !strings.Contains(oe.Message, "tenant_id, id") {
+				t.Errorf("%s(%v): got %v, want an error that names the columns", name, id, err)
+			}
+		}
+	}
+	if ex.lastSQL != "" {
+		t.Errorf("executed %s", ex.lastSQL)
+	}
+}
+
+func TestAuditNamesTheWholeKey(t *testing.T) {
+	ctx := context.Background()
+	var ids []any
+	kn := &KintsNorm{auditHook: AuditHookFunc(func(_ context.Context, e AuditEntry) { ids = append(ids, e.EntityID) })}
+	items := NewRepositoryWithExecutor[tenantItem](kn, &fakeExec{})
+	want := map[string]any{"tenant_id": int64(1), "id": int64(2)}
+	if err := errors.Join(items.Create(ctx, &tenantItem{TenantID: 1, ID: 2}), items.Update(ctx, &tenantItem{TenantID: 1, ID: 2}), items.Delete(ctx, want)); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ids, []any{want, want, want}) {
+		t.Errorf("got %v", ids)
+	}
+}
+
+func TestUpdateIncrementsTheVersionOfTheEntity(t *testing.T) {
+	type unsigned struct {
+		ID      int64  `db:"id"`
+		Version uint32 `db:"version" norm:"version"`
+	}
+	type pointer struct {
+		ID      int64  `db:"id"`
+		Version *int64 `db:"version" norm:"version"`
+	}
+	ctx := context.Background()
+	u, p := &unsigned{ID: 1, Version: 3}, &pointer{ID: 1, Version: new(int64(3))}
+	done, conflict := &fakeExec{}, &fakeExec{tag: "UPDATE 0"}
+	if err := errors.Join((&repo[unsigned]{kn: &KintsNorm{}, exec: done}).Update(ctx, u), (&repo[pointer]{kn: &KintsNorm{}, exec: done}).Update(ctx, p)); err != nil {
+		t.Fatal(err)
+	}
+	if u.Version != 4 || *p.Version != 4 {
+		t.Errorf("versions %d and %d, want 4", u.Version, *p.Version)
+	}
+	if err := (&repo[unsigned]{kn: &KintsNorm{}, exec: conflict}).Update(ctx, u); err == nil || u.Version != 4 {
+		t.Errorf("after a conflict: version %d, err %v", u.Version, err)
 	}
 }
 

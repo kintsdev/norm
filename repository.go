@@ -119,13 +119,16 @@ func (r *repo[T]) write(ctx context.Context, action AuditAction, query string) (
 	return n, err
 }
 
-// writeByID is write for a statement that changes the row with an id. It is an error if there is none.
-func (r *repo[T]) writeByID(ctx context.Context, action AuditAction, id any, query string, args ...any) error {
+// writeByKey is write for a statement that changes the row with a key, whose WHERE clause it adds. It
+// is an error if there is no such row.
+func (r *repo[T]) writeByKey(ctx context.Context, action AuditAction, key rowKey, query string, args ...any) error {
+	where, args := key.where(args)
+	query += where
 	n, err := r.run(ctx, query, args)
 	if err == nil && n == 0 {
 		err = errNotFound()
 	}
-	r.audit(ctx, action, id, nil, query, err)
+	r.audit(ctx, action, key.id, nil, query, err)
 	return err
 }
 
@@ -214,11 +217,11 @@ func (r *repo[T]) insert(ctx context.Context, s statement, v reflect.Value, row 
 
 // entityID returns the key of an entity that was written without an error, for the audit log
 func entityID(v reflect.Value, err error) any {
-	keys := core.StructMapper(v.Type()).PrimaryKeys
-	if err != nil || len(keys) == 0 || v.FieldByIndex(keys[0].Index).IsZero() {
-		return nil
+	isZero := func(key core.Field) bool { return v.FieldByIndex(key.Index).IsZero() }
+	if m := core.StructMapper(v.Type()); err == nil && slices.ContainsFunc(m.PrimaryKeys, func(key core.Field) bool { return !isZero(key) }) {
+		return entityKey(m, v).id
 	}
-	return v.FieldByIndex(keys[0].Index).Interface()
+	return nil
 }
 
 // CreateBatch inserts all entities or none and sets their fields like Create. It runs in a
@@ -344,23 +347,86 @@ func (b batchInsert) read(ctx context.Context, results pgx.BatchResults) error {
 	return err
 }
 
-// idColumn returns the quoted column that methods taking an id compare with: the primary key, or id
-// when the key has several columns
-func idColumn(m *core.StructMapping) string {
-	if len(m.PrimaryKeys) == 1 {
-		return quoteQualified(m.PrimaryKeys[0].Column)
-	}
-	return quoteQualified("id")
+// rowKey selects a row by its primary key
+type rowKey struct {
+	id      any // what users see: the value, or a map by column for a composite key
+	columns []string
+	values  []any
 }
 
+// keyOf returns the key that the id given to a method stands for. Without a primary key the column is
+// id, which the table may have even if the model does not.
+func keyOf(m *core.StructMapping, id any) (rowKey, error) {
+	switch len(m.PrimaryKeys) {
+	case 0:
+		return rowKey{id, []string{"id"}, []any{id}}, nil
+	case 1:
+		return rowKey{id, []string{m.PrimaryKeys[0].Column}, []any{id}}, nil
+	}
+	key := rowKey{id: id}
+	values, _ := id.(map[string]any)
+	for _, pk := range m.PrimaryKeys {
+		if value, ok := values[pk.Column]; ok {
+			key.values = append(key.values, value)
+		}
+		key.columns = append(key.columns, pk.Column)
+	}
+	if len(key.values) != len(key.columns) || len(values) != len(key.columns) {
+		return key, &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("the id of a composite key must be a map[string]any with exactly the columns %s", strings.Join(key.columns, ", "))}
+	}
+	return key, nil
+}
+
+// entityKey returns the key of an entity
+func entityKey(m *core.StructMapping, v reflect.Value) rowKey {
+	if len(m.PrimaryKeys) == 1 {
+		pk := m.PrimaryKeys[0]
+		value := v.FieldByIndex(pk.Index).Interface()
+		return rowKey{value, []string{pk.Column}, []any{value}}
+	}
+	id := map[string]any{}
+	for _, pk := range m.PrimaryKeys {
+		id[pk.Column] = v.FieldByIndex(pk.Index).Interface()
+	}
+	key, _ := keyOf(m, id) // has every column
+	return key
+}
+
+// where returns the WHERE clause of the key, numbered after args, and args with the values of the key
+func (k rowKey) where(args []any) (string, []any) {
+	var sb strings.Builder
+	for i, column := range k.columns {
+		if i == 0 {
+			sb.WriteString(" WHERE ")
+		} else {
+			sb.WriteString(" AND ")
+		}
+		sb.WriteString(quoteQualified(column) + " = ")
+		sqlutil.WritePlaceholder(&sb, len(args)+i+1)
+	}
+	return sb.String(), slices.Concat(args, k.values)
+}
+
+// GetByID returns the row with an id. Like in all methods that take an id, it is a map[string]any
+// with the value of each key column if the model has a composite key.
 func (r *repo[T]) GetByID(ctx context.Context, id any) (*T, error) {
 	m, err := r.model()
 	if err != nil {
 		return nil, err
 	}
-	return r.FindOne(ctx, Eq(idColumn(m), id))
+	key, err := keyOf(m, id)
+	if err != nil {
+		return nil, err
+	}
+	conditions := make([]Condition, len(key.columns))
+	for i, column := range key.columns {
+		conditions[i] = Eq(quoteQualified(column), key.values[i])
+	}
+	return r.FindOne(ctx, conditions...)
 }
 
+// Update writes all fields of an entity to its row. If the model has a version column, it returns an
+// error when the row has another version than the entity, and otherwise increments both.
 func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 	v, err := structValue(entity)
 	if err != nil {
@@ -397,24 +463,24 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 			sets = append(sets, bind(f))
 		}
 	}
-	var where []string
-	for _, pk := range m.PrimaryKeys {
-		where = append(where, bind(pk))
+	key := entityKey(m, v)
+	where, args := key.where(args)
+	version, versioned := m.FieldsByColumn[strings.ToLower(m.VersionColumn)]
+	if versioned { // optimistic locking: only match the version the entity was loaded with
+		where += " AND " + bind(version)
 	}
-	id := v.FieldByIndex(m.PrimaryKeys[0].Index).Interface()
-	// optimistic locking: only match the version the entity was loaded with
-	if m.VersionColumn != "" {
-		where = append(where, bind(m.FieldsByColumn[strings.ToLower(m.VersionColumn)]))
-	}
-	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", r.tableName(), strings.Join(sets, ", "), strings.Join(where, " AND "))
+	query := fmt.Sprintf("UPDATE %s SET %s%s", r.tableName(), strings.Join(sets, ", "), where)
 	affected, err := r.run(ctx, query, args)
 	if err == nil && affected == 0 {
 		err = errNotFound()
-		if m.VersionColumn != "" {
+		if versioned {
 			err = &ORMError{Code: ErrCodeTransaction, Message: "optimistic lock conflict"}
 		}
 	}
-	r.audit(ctx, AuditActionUpdate, id, entity, query, err)
+	if err == nil && versioned {
+		increment(v.FieldByIndex(version.Index))
+	}
+	r.audit(ctx, AuditActionUpdate, key.id, entity, query, err)
 	if err != nil {
 		return err
 	}
@@ -425,10 +491,27 @@ func (r *repo[T]) Update(ctx context.Context, entity *T) error {
 	return nil
 }
 
+// increment adds 1 to an integer field
+func increment(field reflect.Value) {
+	for field.Kind() == reflect.Pointer { // not nil, because a NULL version matches no row
+		field = field.Elem()
+	}
+	switch {
+	case field.CanInt():
+		field.SetInt(field.Int() + 1)
+	case field.CanUint():
+		field.SetUint(field.Uint() + 1)
+	}
+}
+
 // UpdatePartial sets the given columns. Like Update it also sets on_update:now() columns and
 // increments the version, so that an Update of an entity loaded earlier reports a conflict.
 func (r *repo[T]) UpdatePartial(ctx context.Context, id any, fields map[string]any) error {
 	m, err := r.model()
+	if err != nil {
+		return err
+	}
+	key, err := keyOf(m, id)
 	if err != nil {
 		return err
 	}
@@ -453,13 +536,15 @@ func (r *repo[T]) UpdatePartial(ctx context.Context, id any, fields map[string]a
 	if len(sets) == 0 {
 		return nil
 	}
-	args = append(args, id)
-	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = $%d", r.tableName(), strings.Join(sets, ", "), idColumn(m), len(args))
-	return r.writeByID(ctx, AuditActionUpdate, id, query, args...)
+	return r.writeByKey(ctx, AuditActionUpdate, key, fmt.Sprintf("UPDATE %s SET %s", r.tableName(), strings.Join(sets, ", ")), args...)
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id any) error {
 	m, err := r.model()
+	if err != nil {
+		return err
+	}
+	key, err := keyOf(m, id)
 	if err != nil {
 		return err
 	}
@@ -470,8 +555,7 @@ func (r *repo[T]) Delete(ctx context.Context, id any) error {
 			return err
 		}
 	}
-	query := fmt.Sprintf("DELETE FROM %s WHERE %s = $1", r.tableName(), idColumn(m))
-	if err := r.writeByID(ctx, AuditActionDelete, id, query, id); err != nil {
+	if err := r.writeByKey(ctx, AuditActionDelete, key, "DELETE FROM "+r.tableName()); err != nil {
 		return err
 	}
 	if ad, ok := model.(AfterDelete); ok {
@@ -485,14 +569,17 @@ func (r *repo[T]) SoftDelete(ctx context.Context, id any) error {
 	if err != nil {
 		return err
 	}
+	key, err := keyOf(m, id)
+	if err != nil {
+		return err
+	}
 	model := any(new(T))
 	if bsd, ok := model.(BeforeSoftDelete); ok {
 		if err := bsd.BeforeSoftDelete(ctx, id); err != nil {
 			return err
 		}
 	}
-	query := fmt.Sprintf("UPDATE %s SET deleted_at = NOW() WHERE %s = $1", r.tableName(), idColumn(m))
-	if err := r.writeByID(ctx, AuditActionSoftDelete, id, query, id); err != nil {
+	if err := r.writeByKey(ctx, AuditActionSoftDelete, key, "UPDATE "+r.tableName()+" SET deleted_at = NOW()"); err != nil {
 		return err
 	}
 	if asd, ok := model.(AfterSoftDelete); ok {
@@ -514,14 +601,17 @@ func (r *repo[T]) Restore(ctx context.Context, id any) error {
 	if err != nil {
 		return err
 	}
+	key, err := keyOf(m, id)
+	if err != nil {
+		return err
+	}
 	model := any(new(T))
 	if br, ok := model.(BeforeRestore); ok {
 		if err := br.BeforeRestore(ctx, id); err != nil {
 			return err
 		}
 	}
-	query := fmt.Sprintf("UPDATE %s SET deleted_at = NULL WHERE %s = $1", r.tableName(), idColumn(m))
-	if err := r.writeByID(ctx, AuditActionRestore, id, query, id); err != nil {
+	if err := r.writeByKey(ctx, AuditActionRestore, key, "UPDATE "+r.tableName()+" SET deleted_at = NULL"); err != nil {
 		return err
 	}
 	if ar, ok := model.(AfterRestore); ok {

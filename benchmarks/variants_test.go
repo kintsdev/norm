@@ -163,13 +163,7 @@ func normVariant(kn *norm.KintsNorm) variant {
 			if err != nil {
 				return nil, err
 			}
-			return func() error {
-				if err := repo.Update(ctx, u); err != nil {
-					return err
-				}
-				u.Version++ // norm checks the version but does not write it back
-				return nil
-			}, nil
+			return func() error { return repo.Update(ctx, u) }, nil
 		},
 		updatePartial: func(ctx context.Context, id int64, password string) error {
 			return repo.UpdatePartial(ctx, id, map[string]any{"password": password})
