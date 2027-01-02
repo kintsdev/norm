@@ -2,8 +2,9 @@ package norm
 
 import (
 	"context"
-	"errors"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,14 +17,17 @@ type fakeExec struct {
 	rows     [][]any
 	fields   []string
 	err      error
+	delay    time.Duration
 }
 
 func (f *fakeExec) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.lastSQL, f.lastArgs = sql, args
+	time.Sleep(f.delay)
 	return pgconn.CommandTag{}, f.err
 }
 func (f *fakeExec) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	f.lastSQL, f.lastArgs = sql, args
+	time.Sleep(f.delay)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -31,28 +35,38 @@ func (f *fakeExec) Query(ctx context.Context, sql string, args ...any) (pgx.Rows
 }
 func (f *fakeExec) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	f.lastSQL, f.lastArgs = sql, args
-	if f.err != nil {
-		return qbRowErr{err: f.err}
-	}
-	r, _ := f.Query(ctx, sql, args...)
-	return r.(*fakeRows)
+	return errorRow{err: f.err}
 }
 
-// fakeRows implements pgx.Rows
+// fakeRows implements pgx.Rows on Go values
 type fakeRows struct {
-	rows   [][]any
-	fields []string
-	i      int
-	err    error
+	pgx.Rows // panics on the methods that norm does not use
+	rows     [][]any
+	fields   []string
+	i        int // rows read so far; the current row is i-1
 }
 
-func (r *fakeRows) Values() ([]any, error) {
-	if r.i >= len(r.rows) {
-		return nil, errors.New("eof")
-	}
-	v := r.rows[r.i]
+func (r *fakeRows) Next() bool {
 	r.i++
-	return v, nil
+	return r.i <= len(r.rows)
+}
+func (r *fakeRows) Values() ([]any, error) { return r.rows[r.i-1], nil }
+func (r *fakeRows) RawValues() [][]byte {
+	raw := make([][]byte, len(r.fields))
+	for i, v := range r.rows[r.i-1] {
+		if v != nil {
+			raw[i] = []byte{}
+		}
+	}
+	return raw
+}
+func (r *fakeRows) Scan(dest ...any) error {
+	for i, d := range dest {
+		if d != nil {
+			reflect.ValueOf(d).Elem().Set(reflect.ValueOf(r.rows[r.i-1][i]))
+		}
+	}
+	return nil
 }
 func (r *fakeRows) FieldDescriptions() []pgconn.FieldDescription {
 	out := make([]pgconn.FieldDescription, len(r.fields))
@@ -61,19 +75,8 @@ func (r *fakeRows) FieldDescriptions() []pgconn.FieldDescription {
 	}
 	return out
 }
-func (r *fakeRows) Next() bool                    { return r.i < len(r.rows) }
-func (r *fakeRows) Err() error                    { return r.err }
-func (r *fakeRows) Close()                        {}
-func (r *fakeRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
-func (r *fakeRows) RawValues() [][]byte           { return nil }
-func (r *fakeRows) Conn() *pgx.Conn               { return nil }
-
-// implement Row Scan to satisfy pgx.Rows as pgx.Row for QueryRow path
-func (r *fakeRows) Scan(dest ...any) error { return nil }
-
-type qbRowErr struct{ err error }
-
-func (r qbRowErr) Scan(dest ...any) error { return r.err }
+func (r *fakeRows) Err() error { return nil }
+func (r *fakeRows) Close()     {}
 
 func TestQuoteIdentifierAndQualified(t *testing.T) {
 	if QuoteIdentifier(`a"b`) != `"a""b"` {
@@ -168,7 +171,7 @@ func TestFirstNotFoundAndLastRequiresOrder(t *testing.T) {
 func TestRawNamed_StoresValidationError(t *testing.T) {
 	kn := &KintsNorm{}
 	qb := (&QueryBuilder{kn: kn}).RawNamed("select * from t where id = :id and x = :missing", map[string]any{"id": 1})
-	if qb.queryError() == nil {
+	if qb.err == nil {
 		t.Fatalf("expected validation error")
 	}
 	f := &fakeExec{}

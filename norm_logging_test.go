@@ -3,7 +3,6 @@ package norm
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -46,8 +45,5 @@ func TestMakeLogFieldsAndPoolHelpers(t *testing.T) {
 	kn2 := &KintsNorm{}
 	if err := kn2.Close(); err != nil {
 		t.Fatalf("close nil pools: %v", err)
-	}
-	if defaultIfZeroDuration(0, time.Second) != time.Second {
-		t.Fatalf("helper regression")
 	}
 }

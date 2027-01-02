@@ -32,6 +32,11 @@ Supported tokens (selection):
 - **rename:old_name**
 - **collate:...**
 - **comment:...**
+- **-** or **ignore**: the field has no column
 - **type:OVERRIDE** or inline overrides like `varchar(255)`, `numeric(10,2)`, `citext`
 
+A model may name its table itself. Migrations, the repository, `Model(...)` and the relation helpers all use it:
 
+```go
+func (*User) TableName() string { return "app_users" }
+```

@@ -20,4 +20,8 @@ if err == nil {
 
 Within a transaction, use `tx.Exec()` with the builder or repository to ensure statements run on the transaction.
 
+A repository created this way runs everything on the transaction: reads see its uncommitted rows, and `CreateBatch` (as a savepoint) and `CreateCopyFrom` commit or roll back with it.
 
+`WithTransaction` rolls back when the function returns an error or panics. An error of the commit itself, such as a deferred constraint, is returned as an `ORMError`.
+
+Statements in a transaction are never retried one by one, see [Retries](retries.md). To retry, run the whole transaction again.

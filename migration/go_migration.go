@@ -1,10 +1,12 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -49,68 +51,30 @@ func (r *GoMigrationRegistry) MustRegister(m GoMigration) {
 	}
 }
 
-// sorted returns migrations sorted by version ascending.
-func (r *GoMigrationRegistry) sorted() []GoMigration {
-	out := make([]GoMigration, 0, len(r.migrations))
-	for _, m := range r.migrations {
-		out = append(out, m)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })
-	return out
-}
-
 // MigrateUpGo applies pending Go-based migrations in ascending version order.
 func (m *Migrator) MigrateUpGo(ctx context.Context, registry *GoMigrationRegistry) error {
 	if registry == nil || len(registry.migrations) == 0 {
 		return nil
 	}
-
-	tx, err := m.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('github.com/kintsdev/norm-migrate'))`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`); err != nil {
-		return err
-	}
-
-	// fetch already-applied versions
-	applied := map[int64]bool{}
-	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
+	return m.locked(ctx, func(tx pgx.Tx) error {
+		applied, err := appliedVersions(ctx, tx)
+		if err != nil {
 			return err
 		}
-		applied[v] = true
-	}
-	rows.Close()
-
-	for _, mig := range registry.sorted() {
-		if applied[mig.Version] {
-			continue
-		}
-		if err := mig.Up(ctx, tx); err != nil {
-			desc := mig.Description
-			if desc == "" {
-				desc = "unnamed"
+		for _, v := range slices.Sorted(maps.Keys(registry.migrations)) {
+			if slices.Contains(applied, v) {
+				continue
 			}
-			return fmt.Errorf("go migration %d (%s) up failed: %w", mig.Version, desc, err)
+			mig := registry.migrations[v]
+			if err := mig.Up(ctx, tx); err != nil {
+				return fmt.Errorf("go migration %d (%s) up failed: %w", v, cmp.Or(mig.Description, "unnamed"), err)
+			}
+			if err := recordVersion(ctx, tx, v, fmt.Sprintf("go:%d:%s", v, mig.Description)); err != nil {
+				return err
+			}
 		}
-		checksum := computeChecksum(fmt.Sprintf("go:%d:%s", mig.Version, mig.Description))
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, mig.Version, checksum); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 // MigrateDownGo rolls back the last N applied Go-based migrations in descending version order.
@@ -118,62 +82,25 @@ func (m *Migrator) MigrateDownGo(ctx context.Context, registry *GoMigrationRegis
 	if registry == nil || len(registry.migrations) == 0 {
 		return nil
 	}
-	if steps <= 0 {
-		steps = 1
-	}
-
-	tx, err := m.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('github.com/kintsdev/norm-migrate'))`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`); err != nil {
-		return err
-	}
-
-	// get applied versions in descending order
-	applied := []int64{}
-	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations ORDER BY version DESC`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
+	return m.locked(ctx, func(tx pgx.Tx) error {
+		applied, err := appliedVersions(ctx, tx)
+		if err != nil {
 			return err
 		}
-		applied = append(applied, v)
-	}
-	rows.Close()
-
-	rolled := 0
-	for _, v := range applied {
-		if rolled >= steps {
-			break
-		}
-		mig, ok := registry.migrations[v]
-		if !ok {
-			continue // not a Go migration version, skip
-		}
-		if mig.Down == nil {
-			return fmt.Errorf("go migration %d: Down function not provided, cannot rollback", v)
-		}
-		if err := mig.Down(ctx, tx); err != nil {
-			desc := mig.Description
-			if desc == "" {
-				desc = "unnamed"
+		// versions of other kinds of migrations are left alone
+		applied = slices.DeleteFunc(applied, func(v int64) bool { _, ok := registry.migrations[v]; return !ok })
+		for _, v := range applied[:min(max(steps, 1), len(applied))] {
+			mig := registry.migrations[v]
+			if mig.Down == nil {
+				return fmt.Errorf("go migration %d: Down function not provided, cannot rollback", v)
 			}
-			return fmt.Errorf("go migration %d (%s) down failed: %w", v, desc, err)
+			if err := mig.Down(ctx, tx); err != nil {
+				return fmt.Errorf("go migration %d (%s) down failed: %w", v, cmp.Or(mig.Description, "unnamed"), err)
+			}
+			if err := removeVersion(ctx, tx, v); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, v); err != nil {
-			return err
-		}
-		rolled++
-	}
-
-	return tx.Commit(ctx)
+		return nil
+	})
 }

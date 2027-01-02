@@ -1,7 +1,6 @@
 package migration
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 )
@@ -44,66 +43,42 @@ func FormatPlan(plan PlanResult) string {
 	sort.Strings(tables)
 
 	var sb strings.Builder
-	sb.WriteString("Migration Plan\n")
-	// warnings
-	if len(plan.Warnings) > 0 {
-		sb.WriteString("Warnings:\n")
-		for _, w := range plan.Warnings {
-			sb.WriteString("  - ")
-			sb.WriteString(w)
-			sb.WriteString("\n")
+	list := func(title, indent string, items []string) {
+		if len(items) == 0 {
+			return
 		}
+		sb.WriteString(title)
+		for _, item := range items {
+			sb.WriteString(indent + "- " + item + "\n")
+		}
+	}
+	sb.WriteString("Migration Plan\n")
+	if len(plan.Warnings) > 0 {
+		list("Warnings:\n", "  ", plan.Warnings)
 		sb.WriteString("\n")
 	}
 	for _, t := range tables {
-		sb.WriteString(fmt.Sprintf("[%s]\n", t))
 		b := byTable[t]
-		if len(b.statements) > 0 {
-			sb.WriteString("  Statements:\n")
-			for _, s := range b.statements {
-				sb.WriteString("    - ")
-				sb.WriteString(s)
-				sb.WriteString("\n")
-			}
-		}
-		if len(b.unsafe) > 0 {
-			sb.WriteString("  Unsafe:\n")
-			for _, s := range b.unsafe {
-				sb.WriteString("    - ")
-				sb.WriteString(s)
-				sb.WriteString("\n")
-			}
-		}
-		if len(b.destructive) > 0 {
-			sb.WriteString("  Destructive:\n")
-			for _, s := range b.destructive {
-				sb.WriteString("    - ")
-				sb.WriteString(s)
-				sb.WriteString("\n")
-			}
-		}
+		sb.WriteString("[" + t + "]\n")
+		list("  Statements:\n", "    ", b.statements)
+		list("  Unsafe:\n", "    ", b.unsafe)
+		list("  Destructive:\n", "    ", b.destructive)
 		sb.WriteString("\n")
 	}
 	// global items
-	if len(plan.IndexDrops) > 0 {
-		sb.WriteString("[indexes]\n")
-		sb.WriteString("  Drops:\n")
-		for _, s := range plan.IndexDrops {
-			sb.WriteString("    - ")
-			sb.WriteString(s)
+	for _, g := range []struct {
+		title string
+		items []string
+	}{
+		{"[tables]\n  Renames:\n", plan.TableRenames},
+		{"[tables]\n  Drops:\n", plan.TableDrops},
+		{"[indexes]\n  Drops:\n", plan.IndexDrops},
+		{"[constraints]\n  Drops:\n", plan.ConstraintDrops},
+	} {
+		if len(g.items) > 0 {
+			list(g.title, "    ", g.items)
 			sb.WriteString("\n")
 		}
-		sb.WriteString("\n")
-	}
-	if len(plan.ConstraintDrops) > 0 {
-		sb.WriteString("[constraints]\n")
-		sb.WriteString("  Drops:\n")
-		for _, s := range plan.ConstraintDrops {
-			sb.WriteString("    - ")
-			sb.WriteString(s)
-			sb.WriteString("\n")
-		}
-		sb.WriteString("\n")
 	}
 	return sb.String()
 }

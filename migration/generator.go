@@ -1,25 +1,40 @@
 package migration
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
+// createTableSQL holds the statements that create a model's table and what belongs to it
 type createTableSQL struct {
-	Statements []string
+	Table       string
+	Indexes     []indexSQL
+	Constraints []constraintSQL
+	Comments    []commentSQL
 }
 
+type indexSQL struct {
+	Name   string
+	Unique bool
+	SQL    string
+}
+
+type constraintSQL struct{ Name, SQL string }
+
+type commentSQL struct{ Column, Text, SQL string }
+
 func generateCreateTableSQL(mi modelInfo) createTableSQL {
+	var out createTableSQL
+	table := quoteIdent(mi.TableName)
 	cols := make([]string, 0, len(mi.Fields))
-	idxs := []string{}
 	var pk string
-	// composite groups
-	pkGroups := map[string][]string{}
-	uniqueGroups := map[string][]string{}
+	var pkGroups, uniqueGroups columnGroups
 	uniqueNames := map[string]string{}
-	comments := []string{}
 	for _, f := range mi.Fields {
-		col := fmt.Sprintf("%s %s", quoteIdent(f.DBName), normalizeType(f))
+		column := quoteIdent(f.DBName)
+		col := column + " " + normalizeType(f)
 		if f.Collate != "" {
 			col += " COLLATE " + f.Collate
 		}
@@ -34,106 +49,112 @@ func generateCreateTableSQL(mi modelInfo) createTableSQL {
 		}
 		cols = append(cols, col)
 		if f.Comment != "" {
-			// escape single quotes
-			c := strings.ReplaceAll(f.Comment, "'", "''")
-			comments = append(comments, fmt.Sprintf("COMMENT ON COLUMN %s.%s IS '%s'", quoteIdent(mi.TableName), quoteIdent(f.DBName), c))
+			text := strings.ReplaceAll(f.Comment, "'", "''")
+			out.Comments = append(out.Comments, commentSQL{
+				Column: f.DBName, Text: f.Comment, SQL: fmt.Sprintf("COMMENT ON COLUMN %s.%s IS '%s'", table, column, text),
+			})
 		}
 		if f.PrimaryKey {
 			if f.PKGroup != "" {
-				pkGroups[f.PKGroup] = append(pkGroups[f.PKGroup], quoteIdent(f.DBName))
+				pkGroups.add(f.PKGroup, column)
 			} else {
-				pk = f.DBName
+				pk = column
 			}
 		}
-		if f.Unique {
-			if f.UniqueGroup != "" {
-				uniqueGroups[f.UniqueGroup] = append(uniqueGroups[f.UniqueGroup], quoteIdent(f.DBName))
-				if f.UniqueName != "" {
-					uniqueNames[f.UniqueGroup] = f.UniqueName
-				}
-			} else {
-				name := fmt.Sprintf("idx_%s_%s", mi.TableName, f.DBName)
-				if f.IndexName != "" {
-					name = f.IndexName
-				}
-				stmt := fmt.Sprintf("CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s", quoteIdent(name), quoteIdent(mi.TableName))
-				if f.IndexMethod != "" {
-					stmt += fmt.Sprintf(" USING %s", f.IndexMethod)
-				}
-				stmt += fmt.Sprintf("(%s)", quoteIdent(f.DBName))
-				if f.IndexWhere != "" {
-					stmt += fmt.Sprintf(" WHERE %s", f.IndexWhere)
-				}
-				idxs = append(idxs, stmt)
+		if f.Unique && f.UniqueGroup != "" {
+			uniqueGroups.add(f.UniqueGroup, column)
+			if f.UniqueName != "" {
+				uniqueNames[f.UniqueGroup] = f.UniqueName
 			}
+		} else if f.Unique || f.Index {
+			out.Indexes = append(out.Indexes, columnIndex(mi.TableName, f))
 		}
-		if f.Index && !f.Unique {
-			name := fmt.Sprintf("idx_%s_%s", mi.TableName, f.DBName)
-			if f.IndexName != "" {
-				name = f.IndexName
-			}
-			stmt := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s", quoteIdent(name), quoteIdent(mi.TableName))
-			if f.IndexMethod != "" {
-				stmt += fmt.Sprintf(" USING %s", f.IndexMethod)
-			}
-			stmt += fmt.Sprintf("(%s)", quoteIdent(f.DBName))
-			if f.IndexWhere != "" {
-				stmt += fmt.Sprintf(" WHERE %s", f.IndexWhere)
-			}
-			idxs = append(idxs, stmt)
-		}
-		// foreign key constraints
 		if f.FKTable != "" && f.FKColumn != "" {
-			cname := fmt.Sprintf("fk_%s_%s", mi.TableName, f.DBName)
-			if f.FKName != "" {
-				cname = f.FKName
-			}
-			// Note: PostgreSQL does not support IF NOT EXISTS for ADD CONSTRAINT; we'll de-dup in planner
-			stmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s(%s)",
-				quoteIdent(mi.TableName), quoteIdent(cname), quoteIdent(f.DBName), quoteIdent(f.FKTable), quoteIdent(f.FKColumn))
-			if f.FKOnDelete != "" {
-				stmt += fmt.Sprintf(" ON DELETE %s", strings.ToUpper(f.FKOnDelete))
-			}
-			if f.FKOnUpdate != "" {
-				stmt += fmt.Sprintf(" ON UPDATE %s", strings.ToUpper(f.FKOnUpdate))
-			}
-			if f.FKDeferrable {
-				stmt += " DEFERRABLE"
-				if f.FKInitiallyDeferred {
-					stmt += " INITIALLY DEFERRED"
-				}
-			}
-			idxs = append(idxs, stmt)
+			out.Constraints = append(out.Constraints, foreignKey(mi.TableName, f))
 		}
 	}
 	if pk != "" {
-		cols = append(cols, fmt.Sprintf("PRIMARY KEY (%s)", quoteIdent(pk)))
+		cols = append(cols, fmt.Sprintf("PRIMARY KEY (%s)", pk))
 	}
-	// composite PK groups
-	for grp, colsIn := range pkGroups {
-		_ = grp
-		if len(colsIn) > 0 {
-			cols = append(cols, fmt.Sprintf("PRIMARY KEY (%s)", strings.Join(colsIn, ", ")))
+	for _, g := range pkGroups {
+		cols = append(cols, fmt.Sprintf("PRIMARY KEY (%s)", strings.Join(g.columns, ", ")))
+	}
+	for _, g := range uniqueGroups {
+		name := cmp.Or(uniqueNames[g.name], fmt.Sprintf("idx_%s_%s", mi.TableName, g.name))
+		out.Indexes = append(out.Indexes, indexSQL{Name: identName(name), Unique: true, SQL: fmt.Sprintf(
+			"CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s(%s)", quoteIdent(name), table, strings.Join(g.columns, ", "))})
+	}
+	out.Table = fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", table, strings.Join(cols, ", "))
+	return out
+}
+
+// columnGroups collects the columns of composite keys in the order the model declares them
+type columnGroups []struct {
+	name    string
+	columns []string
+}
+
+func (g *columnGroups) add(name, column string) {
+	for i := range *g {
+		if (*g)[i].name == name {
+			(*g)[i].columns = append((*g)[i].columns, column)
+			return
 		}
 	}
-	// composite unique groups
-	for grp, colsIn := range uniqueGroups {
-		name := fmt.Sprintf("idx_%s_%s", mi.TableName, grp)
-		if n, ok := uniqueNames[grp]; ok && n != "" {
-			name = n
-		}
-		idxs = append(idxs, fmt.Sprintf("CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s(%s)", quoteIdent(name), quoteIdent(mi.TableName), strings.Join(colsIn, ", ")))
+	*g = append(*g, struct {
+		name    string
+		columns []string
+	}{name, []string{column}})
+}
+
+func columnIndex(table string, f fieldTag) indexSQL {
+	name := cmp.Or(f.IndexName, fmt.Sprintf("idx_%s_%s", table, f.DBName))
+	stmt := "CREATE INDEX"
+	if f.Unique {
+		stmt = "CREATE UNIQUE INDEX"
 	}
-	sb := strings.Builder{}
-	sb.WriteString("CREATE TABLE IF NOT EXISTS ")
-	sb.WriteString(quoteIdent(mi.TableName))
-	sb.WriteString(" (")
-	sb.WriteString(strings.Join(cols, ", "))
-	sb.WriteString(")")
-	stmts := []string{sb.String()}
-	stmts = append(stmts, idxs...)
-	stmts = append(stmts, comments...)
-	return createTableSQL{Statements: stmts}
+	stmt += fmt.Sprintf(" IF NOT EXISTS %s ON %s", quoteIdent(name), quoteIdent(table))
+	if f.IndexMethod != "" {
+		stmt += " USING " + f.IndexMethod
+	}
+	stmt += fmt.Sprintf("(%s)", quoteIdent(f.DBName))
+	if f.IndexWhere != "" {
+		stmt += " WHERE " + f.IndexWhere
+	}
+	return indexSQL{Name: identName(name), Unique: f.Unique, SQL: stmt}
+}
+
+func foreignKey(table string, f fieldTag) constraintSQL {
+	name := cmp.Or(f.FKName, fmt.Sprintf("fk_%s_%s", table, f.DBName))
+	// Note: PostgreSQL does not support IF NOT EXISTS for ADD CONSTRAINT; the planner leaves out existing ones
+	stmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s(%s)",
+		quoteIdent(table), quoteIdent(name), quoteIdent(f.DBName), quoteIdent(f.FKTable), quoteIdent(f.FKColumn))
+	if f.FKOnDelete != "" {
+		stmt += " ON DELETE " + strings.ToUpper(f.FKOnDelete)
+	}
+	if f.FKOnUpdate != "" {
+		stmt += " ON UPDATE " + strings.ToUpper(f.FKOnUpdate)
+	}
+	if f.FKDeferrable {
+		stmt += " DEFERRABLE"
+		if f.FKInitiallyDeferred {
+			stmt += " INITIALLY DEFERRED"
+		}
+	}
+	return constraintSQL{Name: identName(name), SQL: stmt}
+}
+
+// identName returns a name as the database stores it, cut to the 63 bytes Postgres keeps
+func identName(name string) string {
+	const limit = 63
+	if len(name) <= limit {
+		return name
+	}
+	end := limit
+	for !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return name[:end]
 }
 
 func normalizeType(f fieldTag) string {

@@ -19,6 +19,7 @@ _ = db.Query().Table("users").WithCacheKey("users:first", 10*time.Second).Limit(
 _, _ = db.Query().Table("users").Set("username = ?", "u2").Where("id = ?", 1).WithInvalidateKeys("users:first").ExecUpdate(ctx, nil)
 ```
 
-Note: caching currently targets `[]map[string]any` in the built-in hook.
+Notes:
 
-
+- Caching targets `[]map[string]any`. Cached rows pass through JSON: integers come back as `int64` and other numbers as `float64`, but a value that JSON has no type for, such as a time, comes back as a string.
+- In a transaction, reads skip the cache and keys are invalidated after the commit, so that rows of a transaction that rolls back are never served.

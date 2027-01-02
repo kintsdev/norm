@@ -2,6 +2,7 @@ package norm
 
 import (
 	"bytes"
+	"errors"
 	"log"
 	"strings"
 	"testing"
@@ -28,6 +29,13 @@ func TestStdLoggerAndFormatHelpers(t *testing.T) {
 	StdLogger{}.Info("ignored", Field{Key: "stmt", Value: "SELECT 1;"})
 	if got := strings.TrimSpace(buf.String()); got != "SELECT 1;" {
 		t.Fatalf("stmt shortcut mismatch: %q", got)
+	}
+
+	buf.Reset()
+	StdLogger{}.Error("exec_error", Field{Key: "req", Value: "r1"}, Field{Key: "sql", Value: "SELECT $1"}, Field{Key: "args", Value: []any{1}},
+		Field{Key: "stmt", Value: "SELECT 1;"}, Field{Key: "error", Value: errors.New("two\nlines")})
+	if got := strings.TrimSpace(buf.String()); got != "SELECT 1; -- [ERROR] exec_error req=r1 error=two lines" {
+		t.Fatalf("error next to stmt: %q", got)
 	}
 
 	if got := formatFields([]Field{{Key: "n", Value: 3}, {Key: "s", Value: "x"}}); got != "n=3 s=x" {
@@ -58,6 +66,10 @@ func TestInlineSQLAndSQLLiteral(t *testing.T) {
 		t.Fatalf("inlineSQL should end with semicolon: %q", got)
 	}
 
+	// values that look like placeholders stay values
+	if got := inlineSQL("SELECT $1, $2, '$1', $3", []any{"$2", "x"}); got != "SELECT '$2', 'x', '$1', $3;" {
+		t.Fatalf("inlineSQL replaced inside a value: %q", got)
+	}
 	if got := inlineSQL("SELECT 1", nil); got != "SELECT 1;" {
 		t.Fatalf("inlineSQL no-args mismatch: %q", got)
 	}

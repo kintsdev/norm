@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type okRows struct{}
@@ -18,6 +19,7 @@ func (o okRows) Close()                                       {}
 func (o okRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
 func (o okRows) RawValues() [][]byte                          { return nil }
 func (o okRows) Conn() *pgx.Conn                              { return nil }
+func (o okRows) TypeMap() *pgtype.Map                         { return nil }
 func (o okRows) Scan(_ ...any) error                          { return nil }
 
 type okExec struct{}

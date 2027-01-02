@@ -7,10 +7,8 @@ linters:
     - ineffassign
     - staticcheck
     - unused
-    - gosimple
     - gocritic
     - misspell
-    - gofmt
   exclusions:
     paths:
       - examples

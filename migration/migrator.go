@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -40,279 +43,12 @@ type PlanResult struct {
 	TableRenames          []string // table rename statements detected via model tag
 }
 
-// Plan computes a safe migration plan for given models (public schema)
-func (m *Migrator) Plan(ctx context.Context, models ...any) (PlanResult, error) {
-	plan := PlanResult{}
-	// ensure migrations table exists in plan as safe
-	plan.Statements = append(plan.Statements, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`)
+const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`
 
-	// fetch existing tables and columns with types and nullability
-	rows, err := m.pool.Query(ctx, `
-        SELECT table_name, column_name, data_type, is_nullable, COALESCE(character_maximum_length, -1)
-        FROM information_schema.columns
-        WHERE table_schema = 'public'
-    `)
-	if err != nil {
-		return plan, err
-	}
-	defer rows.Close()
-	type colInfo struct {
-		dataType   string
-		isNullable string
-	}
-	existing := map[string]map[string]colInfo{}
-	for rows.Next() {
-		var tn, cn, dt, nn string
-		var charLen int32
-		if err := rows.Scan(&tn, &cn, &dt, &nn, &charLen); err != nil {
-			return plan, err
-		}
-		if _, ok := existing[tn]; !ok {
-			existing[tn] = map[string]colInfo{}
-		}
-		existing[tn][cn] = colInfo{dataType: canonicalPgType(dt, charLen), isNullable: nn}
-	}
-	if rows.Err() != nil {
-		return plan, rows.Err()
-	}
-
-	// fetch existing constraints upfront to avoid re-adding
-	existingConstraints := map[string]struct{}{}
-	cinit, errc := m.pool.Query(ctx, `
-        SELECT c.conname
-        FROM pg_constraint c
-        JOIN pg_class r ON r.oid = c.conrelid
-        JOIN pg_namespace n ON n.oid = r.relnamespace
-        WHERE n.nspname = 'public' AND c.contype IN ('f','p','u')`)
-	if errc == nil {
-		defer cinit.Close()
-		for cinit.Next() {
-			var name string
-			if err := cinit.Scan(&name); err == nil {
-				existingConstraints[name] = struct{}{}
-			}
-		}
-	}
-
-	modelTables := map[string]struct{}{}
-	for _, model := range models {
-		mi := parseModel(model)
-		modelTables[mi.TableName] = struct{}{}
-
-		// Handle table rename if old name exists and new doesn't
-		if mi.RenameTableFrom != "" {
-			_, oldExists := existing[mi.RenameTableFrom]
-			_, newExists := existing[mi.TableName]
-			if oldExists && !newExists {
-				plan.TableRenames = append(plan.TableRenames, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", quoteIdent(mi.RenameTableFrom), quoteIdent(mi.TableName)))
-				// update tracking so subsequent column checks work against new name
-				existing[mi.TableName] = existing[mi.RenameTableFrom]
-				delete(existing, mi.RenameTableFrom)
-			} else if oldExists && newExists {
-				plan.Warnings = append(plan.Warnings, fmt.Sprintf("both tables %s and %s exist; manual migration likely required", mi.RenameTableFrom, mi.TableName))
-			}
-		}
-
-		if _, ok := existing[mi.TableName]; !ok {
-			sqls := generateCreateTableSQL(mi)
-			// filter out ADD CONSTRAINT if exists already
-			filtered := make([]string, 0, len(sqls.Statements))
-			for _, s := range sqls.Statements {
-				if strings.Contains(s, "ADD CONSTRAINT") {
-					// crude extract name between ADD CONSTRAINT and next space
-					seg := s[strings.Index(s, "ADD CONSTRAINT")+len("ADD CONSTRAINT"):]
-					seg = strings.TrimSpace(seg)
-					cname := seg
-					if i := strings.Index(seg, " "); i > 0 {
-						cname = seg[:i]
-					}
-					cname = strings.Trim(cname, `"`)
-					if _, exists := existingConstraints[cname]; exists {
-						continue
-					}
-				}
-				filtered = append(filtered, s)
-			}
-			plan.Statements = append(plan.Statements, filtered...)
-			continue
-		}
-		for _, f := range mi.Fields {
-			// handle rename
-			if f.RenameFrom != "" {
-				_, oldExists := existing[mi.TableName][f.RenameFrom]
-				_, newExists := existing[mi.TableName][f.DBName]
-				if oldExists && !newExists {
-					plan.Statements = append(plan.Statements, fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", quoteIdent(mi.TableName), quoteIdent(f.RenameFrom), quoteIdent(f.DBName)))
-					// treat as existing after rename for subsequent checks
-					existing[mi.TableName][f.DBName] = existing[mi.TableName][f.RenameFrom]
-					delete(existing[mi.TableName], f.RenameFrom)
-				} else if oldExists && newExists {
-					plan.Warnings = append(plan.Warnings, fmt.Sprintf("both %s and %s exist on %s; manual data migration likely required", f.RenameFrom, f.DBName, mi.TableName))
-				}
-			}
-
-			if _, ok := existing[mi.TableName][f.DBName]; !ok {
-				stmt := "ALTER TABLE " + quoteIdent(mi.TableName) + " ADD COLUMN IF NOT EXISTS " + quoteIdent(f.DBName) + " " + normalizeType(f)
-				if f.Default != "" {
-					stmt += " DEFAULT " + f.Default
-				}
-				plan.Statements = append(plan.Statements, stmt)
-			} else {
-				// type and nullability checks
-				expected := strings.ToLower(normalizeType(f))
-				ci := existing[mi.TableName][f.DBName]
-				have := strings.ToLower(ci.dataType)
-				if expected != "" && have != "" && expected != have {
-					plan.Warnings = append(plan.Warnings, fmt.Sprintf("type change for %s.%s: %s -> %s", mi.TableName, f.DBName, have, expected))
-					plan.UnsafeStatements = append(plan.UnsafeStatements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s",
-						quoteIdent(mi.TableName), quoteIdent(f.DBName), expected, quoteIdent(f.DBName), expected))
-				}
-				// nullability: set NOT NULL if model requires not null and column is nullable
-				if f.NotNull && strings.EqualFold(ci.isNullable, "YES") {
-					plan.Warnings = append(plan.Warnings, fmt.Sprintf("nullability change for %s.%s: NULLABLE -> NOT NULL", mi.TableName, f.DBName))
-					plan.UnsafeStatements = append(plan.UnsafeStatements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL", quoteIdent(mi.TableName), quoteIdent(f.DBName)))
-				}
-			}
-		}
-		sqls := generateCreateTableSQL(mi)
-		if len(sqls.Statements) > 1 {
-			// filter out existing constraints
-			filtered := make([]string, 0, len(sqls.Statements)-1)
-			for _, s := range sqls.Statements[1:] {
-				if strings.Contains(s, "ADD CONSTRAINT") {
-					seg := s[strings.Index(s, "ADD CONSTRAINT")+len("ADD CONSTRAINT"):]
-					seg = strings.TrimSpace(seg)
-					cname := seg
-					if i := strings.Index(seg, " "); i > 0 {
-						cname = seg[:i]
-					}
-					cname = strings.Trim(cname, `"`)
-					if _, exists := existingConstraints[cname]; exists {
-						continue
-					}
-				}
-				filtered = append(filtered, s)
-			}
-			plan.Statements = append(plan.Statements, filtered...)
-		}
-	}
-	// destructive: detect tables in DB but not in any model (opt-in apply)
-	// system tables like schema_migrations are excluded
-	systemTables := map[string]struct{}{"schema_migrations": {}}
-	for tbl := range existing {
-		if _, ok := modelTables[tbl]; ok {
-			continue
-		}
-		if _, ok := systemTables[tbl]; ok {
-			continue
-		}
-		plan.TableDrops = append(plan.TableDrops, fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", quoteIdent(tbl)))
-		plan.Warnings = append(plan.Warnings, fmt.Sprintf("table %s exists in database but not in models; would be dropped with opt-in", tbl))
-	}
-
-	// destructive: drop columns that exist in DB but not in model (opt-in apply)
-	for tbl, cols := range existing {
-		if _, ok := modelTables[tbl]; !ok {
-			continue
-		}
-		// build set of expected columns from model
-		expected := map[string]struct{}{}
-		for _, model := range models {
-			mi := parseModel(model)
-			if mi.TableName != tbl {
-				continue
-			}
-			for _, f := range mi.Fields {
-				expected[strings.ToLower(f.DBName)] = struct{}{}
-			}
-		}
-		for cn := range cols {
-			lcn := strings.ToLower(cn)
-			if _, ok := expected[lcn]; !ok {
-				plan.DestructiveStatements = append(plan.DestructiveStatements, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quoteIdent(tbl), quoteIdent(cn)))
-			}
-		}
-	}
-	// Index diffing: drop indexes that are not expected by model, or with wrong uniqueness
-	idxRows, err := m.pool.Query(ctx, `SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname='public'`)
-	if err == nil {
-		defer idxRows.Close()
-		// build expected index set by name and uniqueness
-		type idxSpec struct{ unique bool }
-		expectedIdx := map[string]idxSpec{}
-		for _, model := range models {
-			mi := parseModel(model)
-			for _, f := range mi.Fields {
-				if f.Unique {
-					expectedIdx[fmt.Sprintf("idx_%s_%s", mi.TableName, f.DBName)] = idxSpec{unique: true}
-				} else if f.Index {
-					expectedIdx[fmt.Sprintf("idx_%s_%s", mi.TableName, f.DBName)] = idxSpec{unique: false}
-				}
-			}
-		}
-		for idxRows.Next() {
-			var tbl, name, def string
-			if err := idxRows.Scan(&tbl, &name, &def); err != nil {
-				continue
-			}
-			if !strings.HasPrefix(name, "idx_") {
-				continue
-			}
-			if spec, ok := expectedIdx[name]; ok {
-				// if uniqueness mismatch, drop so it can be recreated
-				hasUnique := strings.Contains(strings.ToUpper(def), "UNIQUE INDEX")
-				if hasUnique != spec.unique {
-					plan.IndexDrops = append(plan.IndexDrops, fmt.Sprintf("DROP INDEX IF EXISTS %s", quoteIdent(name)))
-				}
-				continue
-			}
-			// unexpected index for this table -> drop
-			plan.IndexDrops = append(plan.IndexDrops, fmt.Sprintf("DROP INDEX IF EXISTS %s", quoteIdent(name)))
-		}
-	}
-
-	// Constraint diffing: drop fk_* constraints not present in model
-	crows, err2 := m.pool.Query(ctx, `
-        SELECT c.conname
-        FROM pg_constraint c
-        JOIN pg_class r ON r.oid = c.conrelid
-        JOIN pg_namespace n ON n.oid = r.relnamespace
-        WHERE n.nspname = 'public' AND c.contype IN ('f')`)
-	if err2 == nil {
-		defer crows.Close()
-		expectedFK := map[string]struct{}{}
-		for _, model := range models {
-			mi := parseModel(model)
-			for _, f := range mi.Fields {
-				if f.FKTable != "" && f.FKColumn != "" {
-					expectedFK[fmt.Sprintf("fk_%s_%s", mi.TableName, f.DBName)] = struct{}{}
-				}
-			}
-		}
-		for crows.Next() {
-			var conname string
-			if err := crows.Scan(&conname); err != nil {
-				continue
-			}
-			if !strings.HasPrefix(conname, "fk_") {
-				continue
-			}
-			if _, ok := expectedFK[conname]; !ok {
-				plan.ConstraintDrops = append(plan.ConstraintDrops, fmt.Sprintf("ALTER TABLE %%s DROP CONSTRAINT %s", quoteIdent(conname)))
-			}
-		}
-	}
-
-	return plan, nil
-}
-
-// AutoMigrate is a placeholder implementation
-func (m *Migrator) AutoMigrate(ctx context.Context, models ...any) error {
-	plan, err := m.Plan(ctx, models...)
-	if err != nil {
-		return err
-	}
-	tx, err := m.pool.Begin(ctx)
+// locked runs fn in a transaction that holds the migration lock, and commits it. Read committed
+// makes fn see what the previous holder of the lock did, whatever the default isolation level is.
+func (m *Migrator) locked(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -320,38 +56,195 @@ func (m *Migrator) AutoMigrate(ctx context.Context, models ...any) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('github.com/kintsdev/norm-migrate'))`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`); err != nil {
+	if _, err := tx.Exec(ctx, createMigrationsTable); err != nil {
 		return err
 	}
-	allStmts := make([]string, 0, len(plan.Statements)+len(plan.TableRenames))
-	// apply table renames first (safe, explicit via model interface)
-	for _, s := range plan.TableRenames {
-		if _, err := tx.Exec(ctx, s); err != nil {
-			return err
-		}
-		allStmts = append(allStmts, s)
-	}
-	for _, s := range plan.Statements {
-		if _, err := tx.Exec(ctx, s); err != nil {
-			return err
-		}
-		allStmts = append(allStmts, s)
-	}
-	checksum := computeChecksum(strings.Join(allStmts, ";"))
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE checksum = $1)`, checksum).Scan(&exists); err != nil {
+	if err := fn(tx); err != nil {
 		return err
-	}
-	if !exists {
-		var maxVersion int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVersion); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, maxVersion+1, checksum); err != nil {
-			return err
-		}
 	}
 	return tx.Commit(ctx)
+}
+
+// appliedVersions returns the recorded versions, newest first
+func appliedVersions(ctx context.Context, tx pgx.Tx) ([]int64, error) {
+	rows, err := tx.Query(ctx, `SELECT version FROM schema_migrations ORDER BY version DESC`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
+}
+
+// recordVersion marks a migration as applied; the checksum of source is kept with it
+func recordVersion(ctx context.Context, tx pgx.Tx, version int64, source string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, version, computeChecksum(source))
+	return err
+}
+
+func removeVersion(ctx context.Context, tx pgx.Tx, version int64) error {
+	_, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version = $1`, version)
+	return err
+}
+
+// Plan computes a safe migration plan for given models (public schema)
+func (m *Migrator) Plan(ctx context.Context, models ...any) (PlanResult, error) {
+	return plan(ctx, m.pool, models)
+}
+
+func plan(ctx context.Context, db querier, models []any) (PlanResult, error) {
+	// ensure migrations table exists in plan as safe
+	plan := PlanResult{Statements: []string{createMigrationsTable}}
+	tables, err := readSchema(ctx, db)
+	if err != nil {
+		return plan, err
+	}
+
+	infos := make([]modelInfo, len(models))
+	modelTables := map[string]bool{"schema_migrations": true}
+	for i, model := range models {
+		infos[i] = parseModel(model)
+		modelTables[infos[i].TableName] = true
+	}
+	// what the models declare, by table; several models may share one
+	expected := map[string]*declared{}
+	for _, mi := range infos {
+		plan.planRename(tables, mi)
+		existing, exists := tables[mi.TableName]
+		want := generateCreateTableSQL(mi)
+		if !exists {
+			existing = &table{}
+			plan.Statements = append(plan.Statements, want.Table)
+		} else {
+			plan.planColumns(existing, mi)
+		}
+		plan.planExtras(existing, want)
+		if expected[mi.TableName] == nil {
+			expected[mi.TableName] = &declared{columns: map[string]bool{}, indexes: map[string]bool{}, constraints: map[string]bool{}}
+		}
+		expected[mi.TableName].add(mi, want)
+	}
+	// destructive, each applied with opt-in only
+	for _, name := range slices.Sorted(maps.Keys(tables)) {
+		if want := expected[name]; want != nil {
+			plan.planDrops(name, tables[name], want)
+		} else if !modelTables[name] && tables[name].droppable {
+			plan.TableDrops = append(plan.TableDrops, fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", quoteIdent(name)))
+			plan.Warnings = append(plan.Warnings, fmt.Sprintf("table %s exists in database but not in models; would be dropped with opt-in", name))
+		}
+	}
+	return plan, nil
+}
+
+// planRename renames a table if its old name exists and its new one does not
+func (p *PlanResult) planRename(tables map[string]*table, mi modelInfo) {
+	old := tables[mi.RenameTableFrom]
+	if mi.RenameTableFrom == "" || old == nil {
+		return
+	}
+	if tables[mi.TableName] != nil {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("both tables %s and %s exist; manual migration likely required", mi.RenameTableFrom, mi.TableName))
+		return
+	}
+	p.TableRenames = append(p.TableRenames, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", quoteIdent(mi.RenameTableFrom), quoteIdent(mi.TableName)))
+	// later checks work with the new name
+	tables[mi.TableName] = old
+	delete(tables, mi.RenameTableFrom)
+}
+
+// planColumns renames and adds columns and reports differences in type and nullability
+func (p *PlanResult) planColumns(existing *table, mi modelInfo) {
+	table := quoteIdent(mi.TableName)
+	for _, f := range mi.Fields {
+		name := quoteIdent(f.DBName)
+		if old, ok := existing.columns[f.RenameFrom]; ok && f.RenameFrom != "" {
+			if _, ok := existing.columns[f.DBName]; ok {
+				p.Warnings = append(p.Warnings, fmt.Sprintf("both %s and %s exist on %s; manual data migration likely required", f.RenameFrom, f.DBName, mi.TableName))
+			} else {
+				p.Statements = append(p.Statements, fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", table, quoteIdent(f.RenameFrom), name))
+				existing.columns[f.DBName] = old
+				delete(existing.columns, f.RenameFrom)
+			}
+		}
+
+		have, ok := existing.columns[f.DBName]
+		if !ok {
+			stmt := "ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + name + " " + normalizeType(f)
+			if f.Default != "" {
+				stmt += " DEFAULT " + f.Default
+			}
+			p.Statements = append(p.Statements, stmt)
+			continue
+		}
+		want, haveType := strings.ToLower(normalizeType(f)), strings.ToLower(have.dataType)
+		if want != "" && haveType != "" && want != haveType {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("type change for %s.%s: %s -> %s", mi.TableName, f.DBName, haveType, want))
+			p.UnsafeStatements = append(p.UnsafeStatements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s", table, name, want, name, want))
+		}
+		if f.NotNull && have.nullable {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("nullability change for %s.%s: NULLABLE -> NOT NULL", mi.TableName, f.DBName))
+			p.UnsafeStatements = append(p.UnsafeStatements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL", table, name))
+		}
+	}
+}
+
+// planExtras creates the indexes, constraints and comments that are missing
+func (p *PlanResult) planExtras(existing *table, want createTableSQL) {
+	for _, idx := range want.Indexes {
+		unique, ok := existing.indexes[idx.Name]
+		if ok && unique == idx.Unique {
+			continue
+		}
+		if ok {
+			// has to be dropped first; without the opt-in the statement below changes nothing
+			p.IndexDrops = append(p.IndexDrops, "DROP INDEX IF EXISTS "+quoteIdent(idx.Name))
+			p.Warnings = append(p.Warnings, fmt.Sprintf("index %s exists with a different uniqueness; would be recreated with opt-in", idx.Name))
+		}
+		p.Statements = append(p.Statements, idx.SQL)
+	}
+	for _, c := range want.Constraints {
+		if _, ok := existing.constraints[c.Name]; !ok {
+			p.Statements = append(p.Statements, c.SQL)
+		}
+	}
+	for _, c := range want.Comments {
+		if existing.comments[c.Column] != c.Text {
+			p.Statements = append(p.Statements, c.SQL)
+		}
+	}
+}
+
+// planDrops lists what the table has and its models do not declare. Of the indexes and foreign keys
+// only those with a generated name count, because others may have been added by hand.
+func (p *PlanResult) planDrops(name string, existing *table, want *declared) {
+	for _, column := range slices.Sorted(maps.Keys(existing.columns)) {
+		if !want.columns[strings.ToLower(column)] {
+			p.DestructiveStatements = append(p.DestructiveStatements, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quoteIdent(name), quoteIdent(column)))
+		}
+	}
+	for _, index := range slices.Sorted(maps.Keys(existing.indexes)) {
+		if strings.HasPrefix(index, "idx_") && !want.indexes[index] {
+			p.IndexDrops = append(p.IndexDrops, "DROP INDEX IF EXISTS "+quoteIdent(index))
+		}
+	}
+	for _, constraint := range slices.Sorted(maps.Keys(existing.constraints)) {
+		if strings.HasPrefix(constraint, "fk_") && existing.constraints[constraint] && !want.constraints[constraint] {
+			p.ConstraintDrops = append(p.ConstraintDrops, fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s", quoteIdent(name), quoteIdent(constraint)))
+		}
+	}
+}
+
+// declared is what the models of one table contain
+type declared struct{ columns, indexes, constraints map[string]bool }
+
+func (d *declared) add(mi modelInfo, sql createTableSQL) {
+	for _, f := range mi.Fields {
+		d.columns[strings.ToLower(f.DBName)] = true
+	}
+	for _, idx := range sql.Indexes {
+		d.indexes[idx.Name] = true
+	}
+	for _, c := range sql.Constraints {
+		d.constraints[c.Name] = true
+	}
 }
 
 // ApplyOptions controls execution of destructive statements
@@ -362,88 +255,52 @@ type ApplyOptions struct {
 	AllowDropTables      bool
 }
 
+// AutoMigrate applies the safe part of the plan: it creates, adds and renames, and drops nothing
+func (m *Migrator) AutoMigrate(ctx context.Context, models ...any) error {
+	return m.AutoMigrateWithOptions(ctx, ApplyOptions{}, models...)
+}
+
 // AutoMigrateWithOptions applies plan with additional options (e.g., allow drops)
 func (m *Migrator) AutoMigrateWithOptions(ctx context.Context, opts ApplyOptions, models ...any) error {
-	plan, err := m.Plan(ctx, models...)
-	if err != nil {
-		return err
-	}
-	tx, err := m.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('github.com/kintsdev/norm-migrate'))`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), checksum TEXT)`); err != nil {
-		return err
-	}
-	allStmts := make([]string, 0, len(plan.Statements)+len(plan.DestructiveStatements)+len(plan.IndexDrops)+len(plan.ConstraintDrops)+len(plan.TableRenames)+len(plan.TableDrops))
-	// apply table renames first (safe, explicit via model interface)
-	for _, s := range plan.TableRenames {
-		if _, err := tx.Exec(ctx, s); err != nil {
+	return m.locked(ctx, func(tx pgx.Tx) error {
+		// planned under the lock, so that another instance cannot change the schema in between
+		plan, err := plan(ctx, tx, models)
+		if err != nil {
 			return err
 		}
-		allStmts = append(allStmts, s)
-	}
-	for _, s := range plan.Statements {
-		if _, err := tx.Exec(ctx, s); err != nil {
-			return err
+		stmts := plan.TableRenames
+		if opts.AllowDropIndexes { // before the statements that may recreate one
+			stmts = append(stmts, plan.IndexDrops...)
 		}
-		allStmts = append(allStmts, s)
-	}
-	if opts.AllowDropColumns {
-		for _, s := range plan.DestructiveStatements {
+		stmts = append(stmts, plan.Statements...)
+		if opts.AllowDropConstraints {
+			stmts = append(stmts, plan.ConstraintDrops...)
+		}
+		if opts.AllowDropColumns {
+			stmts = append(stmts, plan.DestructiveStatements...)
+		}
+		if opts.AllowDropTables {
+			stmts = append(stmts, plan.TableDrops...)
+		}
+		for _, s := range stmts {
 			if _, err := tx.Exec(ctx, s); err != nil {
 				return err
 			}
-			allStmts = append(allStmts, s)
 		}
+		return recordPlan(ctx, tx, stmts)
+	})
+}
+
+// recordPlan records the applied statements under the next version, unless the same ones are there
+// already. A plan that only makes sure that schema_migrations exists counts for an empty table.
+func recordPlan(ctx context.Context, tx pgx.Tx, stmts []string) error {
+	isNew := `NOT EXISTS (SELECT 1 FROM schema_migrations WHERE checksum = $1)`
+	if len(stmts) == 1 {
+		isNew = `COUNT(*) = 0`
 	}
-	if opts.AllowDropIndexes {
-		for _, s := range plan.IndexDrops {
-			if _, err := tx.Exec(ctx, s); err != nil {
-				return err
-			}
-			allStmts = append(allStmts, s)
-		}
-	}
-	if opts.AllowDropConstraints {
-		for _, s := range plan.ConstraintDrops {
-			// unresolved %s placeholder -> skip for safety
-			if strings.Contains(s, "%s") {
-				continue
-			}
-			if _, err := tx.Exec(ctx, s); err != nil {
-				return err
-			}
-			allStmts = append(allStmts, s)
-		}
-	}
-	if opts.AllowDropTables {
-		for _, s := range plan.TableDrops {
-			if _, err := tx.Exec(ctx, s); err != nil {
-				return err
-			}
-			allStmts = append(allStmts, s)
-		}
-	}
-	checksum := computeChecksum(strings.Join(allStmts, ";"))
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE checksum = $1)`, checksum).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		var maxVersion int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVersion); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, maxVersion+1, checksum); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
+	_, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum)
+		SELECT COALESCE(MAX(version), 0) + 1, $1::text FROM schema_migrations HAVING `+isNew, computeChecksum(strings.Join(stmts, ";")))
+	return err
 }
 
 func computeChecksum(s string) string {

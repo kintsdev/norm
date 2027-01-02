@@ -51,3 +51,14 @@ func TestUpdateStructByPKBuildsSQL(t *testing.T) {
 		t.Fatalf("no exec recorded")
 	}
 }
+
+func TestUpdateStructByPKSkipsIgnoredFields(t *testing.T) {
+	ex := &recExecQB{}
+	qb := (&QueryBuilder{kn: &KintsNorm{}, exec: ex}).Table("docs")
+	if _, err := qb.UpdateStructByPK(context.Background(), &hookedDoc{ID: 1, Name: "a", Revision: 3, Note: "n"}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if want := `UPDATE docs SET "name" = $1, "version" = $2 WHERE "id" = $3`; ex.lastSQL != want {
+		t.Errorf("got  %s\nwant %s", ex.lastSQL, want)
+	}
+}

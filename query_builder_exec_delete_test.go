@@ -9,17 +9,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type execErr struct{ err error }
-
-func (e execErr) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, e.err
-}
-func (e execErr) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) { return nil, e.err }
-func (e execErr) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row        { return errorRow{err: e.err} }
-
 func TestQueryBuilder_Exec_ErrorWrapped(t *testing.T) {
 	kn := &KintsNorm{}
-	qb := (&QueryBuilder{kn: kn, exec: execErr{err: errors.New("context canceled")}}).Raw("DELETE FROM t WHERE id = ?", 1)
+	qb := (&QueryBuilder{kn: kn, exec: fakePgxExec{err: errors.New("context canceled")}}).Raw("DELETE FROM t WHERE id = ?", 1)
 	if err := qb.Exec(context.Background()); err == nil {
 		t.Fatalf("expected error")
 	}

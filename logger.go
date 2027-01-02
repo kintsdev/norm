@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	sqlutil "github.com/kintsdev/norm/internal/sqlutil"
 )
 
 // Field represents a structured logging field
@@ -54,16 +56,28 @@ func (StdLogger) Info(msg string, fields ...Field)  { stdLogPrint("INFO", msg, f
 func (StdLogger) Warn(msg string, fields ...Field)  { stdLogPrint("WARN", msg, fields...) }
 func (StdLogger) Error(msg string, fields ...Field) { stdLogPrint("ERROR", msg, fields...) }
 
+// stdLogPrint prints a statement as SQL that can be pasted, with the other fields in a comment
 func stdLogPrint(level string, msg string, fields ...Field) {
+	var stmt string
+	var others []Field
 	for _, f := range fields {
-		if f.Key == "stmt" {
-			if s, ok := f.Value.(string); ok && s != "" {
-				log.Printf("%s", s)
-				return
-			}
+		switch f.Key {
+		case "stmt":
+			stmt, _ = f.Value.(string)
+		case "sql", "args": // part of the statement
+		default:
+			others = append(others, f)
 		}
 	}
-	log.Printf("[%s] %s %s", level, msg, formatFields(fields))
+	switch {
+	case stmt == "":
+		log.Printf("[%s] %s %s", level, msg, formatFields(fields))
+	case len(others) == 0:
+		log.Print(stmt)
+	default:
+		comment := strings.ReplaceAll(formatFields(others), "\n", " ")
+		log.Printf("%s -- [%s] %s %s", stmt, level, msg, comment)
+	}
 }
 
 func formatFields(fields []Field) string {
@@ -85,21 +99,14 @@ func formatFields(fields []Field) string {
 
 // inlineSQL returns a paste-ready SQL with all $n placeholders inlined as SQL literals and a trailing semicolon
 func inlineSQL(query string, args []any) string {
-	if len(args) == 0 {
-		qs := strings.TrimSpace(query)
-		if strings.HasSuffix(qs, ";") {
-			return query
+	inlined := sqlutil.RewritePlaceholders(query, func(out *strings.Builder, n int, _ string) {
+		if n < 1 || n > len(args) {
+			sqlutil.WritePlaceholder(out, n)
+			return
 		}
-		return query + ";"
-	}
-	inlined := query
-	for i := len(args); i >= 1; i-- {
-		ph := fmt.Sprintf("$%d", i)
-		lit := sqlLiteral(args[i-1])
-		inlined = strings.ReplaceAll(inlined, ph, lit)
-	}
-	qs := strings.TrimSpace(inlined)
-	if strings.HasSuffix(qs, ";") {
+		out.WriteString(sqlLiteral(args[n-1]))
+	})
+	if strings.HasSuffix(strings.TrimSpace(inlined), ";") {
 		return inlined
 	}
 	return inlined + ";"

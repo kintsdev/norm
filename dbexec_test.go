@@ -20,12 +20,8 @@ func (f fakePgxExec) Query(ctx context.Context, sql string, args ...any) (pgx.Ro
 	return nil, f.err
 }
 func (f fakePgxExec) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	return fakeRowErr{err: f.err}
+	return errorRow(f)
 }
-
-type fakeRowErr struct{ err error }
-
-func (r fakeRowErr) Scan(dest ...any) error { return r.err }
 
 func TestBreakerExecuter_ErrShortCircuit(t *testing.T) {
 	kn := &KintsNorm{}

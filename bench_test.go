@@ -27,7 +27,7 @@ func BenchmarkSQLUtilConvertPlaceholders(b *testing.B) {
 	tpl := "SELECT a, b, c FROM tbl WHERE x = ? AND y IN (?,?,?) AND (z BETWEEN ? AND ?) AND (m = ? OR n = ?) ORDER BY a DESC LIMIT 50 OFFSET 100"
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = sqlutil.ConvertQMarksToPgPlaceholders(tpl)
+		_, _ = sqlutil.ConvertQMarks(tpl, 1)
 	}
 }
 
@@ -113,16 +113,6 @@ func BenchmarkConditionDSLCompose10(b *testing.B) {
 	}
 }
 
-// BenchmarkRepoOnUpdateNowColumns measures discovery of on_update:now() columns via tags.
-func BenchmarkRepoOnUpdateNowColumns(b *testing.B) {
-	r := &repo[benchUser]{}
-	typ := reflect.TypeFor[benchUser]()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = r.onUpdateNowColumns(typ)
-	}
-}
-
 // BenchmarkRepoExtractValuesByColumns measures reflection-based value extraction by column list.
 func BenchmarkRepoExtractValuesByColumns(b *testing.B) {
 	r := &repo[benchUser]{}
@@ -144,7 +134,7 @@ func BenchmarkSQLUtilConvertPlaceholdersHuge(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = sqlutil.ConvertQMarksToPgPlaceholders(long.String())
+		_, _ = sqlutil.ConvertQMarks(long.String(), 1)
 	}
 }
 

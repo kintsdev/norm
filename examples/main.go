@@ -192,11 +192,7 @@ func main() {
 	// ensure some data
 	_ = repo.Create(ctx, &User{Email: "rel@example.com", Username: "rel", Password: "pw"})
 	_, _ = db.Query().Table("profiles").Insert("user_id", "bio").Values(1, "p1").ExecInsert(ctx, nil)
-	var parents []*User
-	ptmp, _ := repo.Find(ctx)
-	for _, p := range ptmp {
-		parents = append(parents, p)
-	}
+	parents, _ := repo.Find(ctx)
 	_ = norm.EagerLoadMany(ctx, db, parents, func(u *User) any { return u.ID }, "user_id", func(u *User, ps []*Profile) {
 		// just demonstrate wiring
 		_ = ps

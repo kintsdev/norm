@@ -44,6 +44,36 @@ func BenchmarkE2E_FindPage(b *testing.B) {
 	}
 }
 
+// BenchmarkE2E_GetByID measures reading a single row, where the fixed cost of a query weighs most.
+func BenchmarkE2E_GetByID(b *testing.B) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, _ = kn.Pool().Exec(ctx, "TRUNCATE users RESTART IDENTITY CASCADE")
+	repo := kintsnorm.NewRepository[User](kn)
+	if err := repo.Create(ctx, &User{Email: "one@example.com", Username: "one", Password: "x"}); err != nil {
+		b.Fatal(err)
+	}
+	get := func(b *testing.B) {
+		if _, err := repo.GetByID(ctx, 1); err != nil {
+			b.Error(err)
+		}
+	}
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			get(b)
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				get(b)
+			}
+		})
+	})
+}
+
 // BenchmarkE2E_QueryBuilderScanStructs measures scanning into structs for a page-sized read.
 func BenchmarkE2E_QueryBuilderScanStructs(b *testing.B) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -88,6 +118,68 @@ func BenchmarkE2E_CopyFrom(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		batch := mkBatch(i * batchSize)
 		_, _ = repo.CreateCopyFrom(ctx, batch, "email", "username", "password")
+	}
+}
+
+// BenchmarkE2E_CreateBatch measures inserting 100 entities with one CreateBatch call.
+func BenchmarkE2E_CreateBatch(b *testing.B) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	_, _ = kn.Pool().Exec(ctx, "TRUNCATE users RESTART IDENTITY CASCADE")
+	repo := kintsnorm.NewRepository[User](kn)
+	b.ReportAllocs()
+	n := 0
+	for b.Loop() {
+		batch := make([]*User, 100)
+		for i := range batch {
+			batch[i] = &User{Email: fmt.Sprintf("cb%08d@example.com", n), Username: fmt.Sprintf("cb%08d", n), Password: "pw"}
+			n++
+		}
+		if err := repo.CreateBatch(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// seedManyUsers fills users with 50k rows, so reading all of them costs visibly more than reading one.
+func seedManyUsers(b *testing.B, ctx context.Context) {
+	b.Helper()
+	for _, sql := range []string{
+		"TRUNCATE users RESTART IDENTITY CASCADE",
+		"INSERT INTO users(email, username, password, is_active) SELECT 'm' || i || '@example.com', 'm' || i, 'pw', true FROM generate_series(1, 50000) i",
+		"ANALYZE users",
+	} {
+		if _, err := kn.Pool().Exec(ctx, sql); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkE2E_Exists measures Repository.Exists when many rows match.
+func BenchmarkE2E_Exists(b *testing.B) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	seedManyUsers(b, ctx)
+	repo := kintsnorm.NewRepository[User](kn)
+	b.ReportAllocs()
+	for b.Loop() {
+		if ok, err := repo.Exists(ctx, kintsnorm.Eq("is_active", true)); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+	}
+}
+
+// BenchmarkE2E_RawFirst measures Raw(...).First on a query that matches many rows.
+func BenchmarkE2E_RawFirst(b *testing.B) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	seedManyUsers(b, ctx)
+	b.ReportAllocs()
+	for b.Loop() {
+		var u User
+		if err := kn.Query().Raw("SELECT * FROM users WHERE is_active = ?", true).First(ctx, &u); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

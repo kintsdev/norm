@@ -2,11 +2,7 @@ package norm
 
 import (
 	"context"
-	"fmt"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type relParent struct {
@@ -22,56 +18,6 @@ type relChild struct {
 	Title    string `db:"title"`
 }
 
-// relFakeExec returns configurable rows for Query calls
-type relFakeExec struct {
-	lastSQL  string
-	lastArgs []any
-	rows     [][]any
-	fields   []string
-}
-
-func (f *relFakeExec) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	f.lastSQL, f.lastArgs = sql, args
-	return pgconn.CommandTag{}, nil
-}
-func (f *relFakeExec) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-	f.lastSQL, f.lastArgs = sql, args
-	return &relFakeRows{rows: f.rows, fields: f.fields}, nil
-}
-func (f *relFakeExec) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
-	f.lastSQL, f.lastArgs = sql, args
-	return &relFakeRows{rows: f.rows, fields: f.fields}
-}
-
-type relFakeRows struct {
-	rows   [][]any
-	fields []string
-	i      int
-}
-
-func (r *relFakeRows) Values() ([]any, error) {
-	if r.i >= len(r.rows) {
-		return nil, fmt.Errorf("eof")
-	}
-	v := r.rows[r.i]
-	r.i++
-	return v, nil
-}
-func (r *relFakeRows) FieldDescriptions() []pgconn.FieldDescription {
-	out := make([]pgconn.FieldDescription, len(r.fields))
-	for i, n := range r.fields {
-		out[i] = pgconn.FieldDescription{Name: n}
-	}
-	return out
-}
-func (r *relFakeRows) Next() bool                    { return r.i < len(r.rows) }
-func (r *relFakeRows) Err() error                    { return nil }
-func (r *relFakeRows) Close()                        {}
-func (r *relFakeRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
-func (r *relFakeRows) RawValues() [][]byte           { return nil }
-func (r *relFakeRows) Conn() *pgx.Conn               { return nil }
-func (r *relFakeRows) Scan(dest ...any) error        { return nil }
-
 func TestEagerLoadMany_EmptyParents(t *testing.T) {
 	kn := &KintsNorm{}
 	var parents []*relParent
@@ -86,7 +32,7 @@ func TestEagerLoadMany_EmptyParents(t *testing.T) {
 }
 
 func TestEagerLoadMany_GroupsChildren(t *testing.T) {
-	ex := &relFakeExec{
+	ex := &fakeExec{
 		fields: []string{"id", "parent_id", "title"},
 		rows: [][]any{
 			{int64(10), int64(1), "child-a"},
@@ -149,7 +95,7 @@ func TestEagerLoadMany_GroupsChildren(t *testing.T) {
 }
 
 func TestLazyLoadMany_BuildsCorrectQuery(t *testing.T) {
-	ex := &relFakeExec{
+	ex := &fakeExec{
 		fields: []string{"id", "parent_id", "title"},
 		rows: [][]any{
 			{int64(10), int64(5), "lazy-child"},
@@ -187,7 +133,7 @@ func TestLazyLoadMany_BuildsCorrectQuery(t *testing.T) {
 
 func TestEagerLoadMany_QueryErrorPropagates(t *testing.T) {
 	// Build a fake exec that returns an error
-	errExec := &relFakeExec{
+	errExec := &fakeExec{
 		fields: []string{"id", "parent_id", "title"},
 		rows:   nil, // no rows
 	}
@@ -209,7 +155,7 @@ func TestRelChild_StructMapping(t *testing.T) {
 	// Verify that relChild struct maps correctly via StructMapper
 	// This tests the core reflection path used by relations
 	var c relChild
-	qb := &QueryBuilder{kn: &KintsNorm{}, exec: &relFakeExec{
+	qb := &QueryBuilder{kn: &KintsNorm{}, exec: &fakeExec{
 		fields: []string{"id", "parent_id", "title"},
 		rows: [][]any{
 			{int64(1), int64(2), "test-title"},

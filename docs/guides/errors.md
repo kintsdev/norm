@@ -7,7 +7,7 @@ Error codes and typical sources:
 - ErrCodeConnection: connection issues, circuit breaker open
 - ErrCodeNotFound: no rows for `First`/`Last`, repository `GetByID`/`FindOne`
 - ErrCodeDuplicate: unique constraint violations (PG 23505)
-- ErrCodeConstraint: FK/check/not-null violations (PG 23503/23514/23502)
+- ErrCodeConstraint: FK/check/not-null/restrict/exclusion violations (PG 23503/23514/23502/23001/23P01)
 - ErrCodeTransaction: serialization failures (PG 40001), context canceled, tx errors
 - ErrCodeMigration: migration-specific errors
 - ErrCodeValidation: bad inputs (wrong dest type, missing OrderBy for Last, etc.)
@@ -19,7 +19,7 @@ Error codes and typical sources:
 PostgreSQL mapping (subset):
 
 - 23505 → ErrCodeDuplicate
-- 23503/23514/23502 → ErrCodeConstraint
+- 23503/23514/23502/23001/23P01 → ErrCodeConstraint
 - 40001 → ErrCodeTransaction
 
 Special cases:
@@ -73,7 +73,7 @@ Validation errors examples:
 
 - `Last` without `OrderBy`
 - `Exec` called without prior `Raw`
-- Wrong dest type for `Find/ExecInsert/ExecUpdate` (expecting `[]map[string]any` for RETURNING)
+- Wrong dest type for `Find` (expecting a pointer to a slice of structs or maps) or for `ExecInsert/ExecUpdate` with RETURNING (expecting `*[]map[string]any`); reported before the statement runs
 
 Observability:
 

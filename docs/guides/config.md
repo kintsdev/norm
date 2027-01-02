@@ -30,6 +30,8 @@ cfg := &norm.Config{
 db, err := norm.New(cfg)
 ```
 
+Values may contain spaces and quotes. A field that is left empty falls back to what pgx uses by default, for example `PGPASSWORD` for an empty `Password`. `ConnectTimeout` is rounded up to whole seconds.
+
 Alternatively:
 
 ```go
@@ -37,5 +39,3 @@ db, err := norm.NewWithConnString("host=... port=... dbname=... user=... passwor
 ```
 
 `ReadOnlyConnString` enables a read-replica pool. Reads are routed automatically; force with `QueryRead()` or `UseReadPool()` and override with `UsePrimary()`.
-
-

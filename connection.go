@@ -73,46 +73,33 @@ func healthCheck(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// withRetry executes fn with basic retry on transient errors
+// withRetry executes fn and repeats it on transient errors, as often as the config allows
 func (kn *KintsNorm) withRetry(ctx context.Context, fn func() error) error {
+	err := fn()
+	if kn == nil || kn.config == nil {
+		return err
+	}
 	// Circuit check is handled at executor-level; do not duplicate here
-	attempts := 0
-	baseBackoff := 0 * time.Millisecond
-	if kn.config != nil {
-		attempts = kn.config.RetryAttempts
-		baseBackoff = kn.config.RetryBackoff
-	}
-	if attempts <= 0 {
-		return fn()
-	}
-	var err error
-	for i := 0; i < attempts; i++ {
-		// allow external cancellation between attempts
+	for attempt := 1; attempt < kn.config.RetryAttempts && isTransient(err); attempt++ {
 		select {
+		case <-time.After(retryDelay(kn.config.RetryBackoff, attempt)):
 		case <-ctx.Done():
-			return ctx.Err()
-		default:
+			return err
 		}
-
 		err = fn()
-		if err == nil {
-			return nil
-		}
-		if i < attempts-1 && baseBackoff > 0 {
-			// exponential backoff with jitter
-			sleep := baseBackoff << i
-			// cap to 5 seconds
-			sleep = min(sleep, 5*time.Second)
-			// random jitter: +/- 25%
-			jitter := time.Duration(rand.Int64N(int64(sleep) / 2))
-			delay := sleep - sleep/4 + jitter
-			// respect context during backoff wait
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
 	}
 	return err
+}
+
+// retryDelay doubles the backoff with each attempt up to 5 seconds and varies it by 25%
+func retryDelay(backoff time.Duration, attempt int) time.Duration {
+	const limit = 5 * time.Second
+	if backoff <= 0 {
+		return 0
+	}
+	for ; attempt > 1 && backoff < limit; attempt-- {
+		backoff *= 2
+	}
+	backoff = min(backoff, limit)
+	return backoff - backoff/4 + rand.N(backoff/2+1)
 }

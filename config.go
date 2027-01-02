@@ -1,7 +1,9 @@
 package norm
 
 import (
-	"fmt"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -45,15 +47,27 @@ func (c *Config) ConnString() string {
 	if port == 0 {
 		port = 5432
 	}
-	return fmt.Sprintf(
-		"host=%s port=%d dbname=%s user=%s password=%s sslmode=%s application_name=%s connect_timeout=%d",
-		host,
-		port,
-		c.Database,
-		c.Username,
-		c.Password,
-		ssl,
-		c.ApplicationName,
-		int(c.ConnectTimeout.Seconds()),
-	)
+	var sb strings.Builder
+	add := func(key, value string) {
+		if value == "" {
+			return
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		if strings.ContainsAny(value, " \t\r\n\f\v'\\") {
+			value = "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
+		}
+		sb.WriteString(key + "=" + value)
+	}
+	add("host", host)
+	add("port", strconv.Itoa(port))
+	add("dbname", c.Database)
+	add("user", c.Username)
+	add("password", c.Password)
+	add("sslmode", ssl)
+	add("application_name", c.ApplicationName)
+	// whole seconds only, and 0 means no timeout: round up
+	add("connect_timeout", strconv.Itoa(int(math.Ceil(c.ConnectTimeout.Seconds()))))
+	return sb.String()
 }

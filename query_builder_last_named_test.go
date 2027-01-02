@@ -7,7 +7,7 @@ import (
 
 func TestLast_SuccessFlipsOrder(t *testing.T) {
 	kn := &KintsNorm{}
-	f := &fakeExecRU{rows: [][]any{{int64(42)}}, fields: []string{"id"}}
+	f := &fakeExec{rows: [][]any{{int64(42)}}, fields: []string{"id"}}
 	qb := (&QueryBuilder{kn: kn, exec: f}).Table("t").OrderBy("id ASC").Returning("id")
 	var out []map[string]any
 	if err := qb.Last(context.Background(), &out); err != nil {

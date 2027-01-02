@@ -1,6 +1,7 @@
 package norm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -36,28 +37,12 @@ func New(config *Config, opts ...Option) (*KintsNorm, error) {
 		return nil, errors.New("config is nil")
 	}
 
-	options := defaultOptions()
-	for _, opt := range opts {
-		opt(&options)
-	}
-
 	pool, err := newPool(context.Background(), config)
 	if err != nil {
 		return nil, err
 	}
 
-	kn := &KintsNorm{
-		pool:               pool,
-		config:             config,
-		logger:             options.logger,
-		logMode:            options.logMode,
-		metrics:            options.metrics,
-		cache:              options.cache,
-		logContextFields:   options.logContextFields,
-		slowQueryThreshold: options.slowQueryThreshold,
-		maskParams:         options.maskParams,
-		auditHook:          options.auditHook,
-	}
+	kn := newClient(pool, config, opts)
 	// optional read-only pool
 	if config.ReadOnlyConnString != "" {
 		rp, rerr := newPoolFromConnString(context.Background(), config.ReadOnlyConnString)
@@ -67,13 +52,12 @@ func New(config *Config, opts ...Option) (*KintsNorm, error) {
 		}
 		kn.readPool = rp
 	}
-	kn.migrator = migration.NewMigrator(kn.pool)
 	// initialize circuit breaker if enabled
 	if config.CircuitBreakerEnabled {
 		kn.breaker = newCircuitBreaker(circuitBreakerConfig{
-			failureThreshold:    defaultIfZeroInt(config.CircuitFailureThreshold, 5),
-			openTimeout:         defaultIfZeroDuration(config.CircuitOpenTimeout, 30*time.Second),
-			halfOpenMaxInFlight: defaultIfZeroInt(config.CircuitHalfOpenMaxCalls, 1),
+			failureThreshold:    cmp.Or(config.CircuitFailureThreshold, 5),
+			openTimeout:         cmp.Or(config.CircuitOpenTimeout, 30*time.Second),
+			halfOpenMaxInFlight: cmp.Or(config.CircuitHalfOpenMaxCalls, 1),
 			onStateChange: func(state string) {
 				if kn.metrics != nil {
 					kn.metrics.CircuitStateChanged(state)
@@ -86,29 +70,31 @@ func New(config *Config, opts ...Option) (*KintsNorm, error) {
 
 // NewWithConnString creates a new KintsNorm instance from a full pgx connection string
 func NewWithConnString(connString string, opts ...Option) (*KintsNorm, error) {
-	options := defaultOptions()
-	for _, opt := range opts {
-		opt(&options)
-	}
-
 	pool, err := newPoolFromConnString(context.Background(), connString)
 	if err != nil {
 		return nil, err
 	}
-	kn := &KintsNorm{
+	return newClient(pool, nil, opts), nil
+}
+
+func newClient(pool *pgxpool.Pool, config *Config, opts []Option) *KintsNorm {
+	options := defaultOptions()
+	for _, opt := range opts {
+		opt(&options)
+	}
+	return &KintsNorm{
 		pool:               pool,
-		config:             nil,
+		config:             config,
 		logger:             options.logger,
 		logMode:            options.logMode,
 		metrics:            options.metrics,
 		cache:              options.cache,
+		migrator:           migration.NewMigrator(pool),
 		logContextFields:   options.logContextFields,
 		slowQueryThreshold: options.slowQueryThreshold,
 		maskParams:         options.maskParams,
 		auditHook:          options.auditHook,
 	}
-	kn.migrator = migration.NewMigrator(kn.pool)
-	return kn, nil
 }
 
 // makeLogFields constructs structured logging fields honoring context extractors and masking options
@@ -129,26 +115,9 @@ func (kn *KintsNorm) makeLogFields(ctx context.Context, query string, args []any
 	return fields
 }
 
-// default helpers (kept here to avoid extra utils file)
-func defaultIfZeroInt(v, def int) int {
-	if v == 0 {
-		return def
-	}
-	return v
-}
-func defaultIfZeroDuration(v, def time.Duration) time.Duration {
-	if v == 0 {
-		return def
-	}
-	return v
-}
-
 // AutoMigrate runs schema migrations for given models
 func (kn *KintsNorm) AutoMigrate(models ...any) error {
-	if err := kn.migrator.AutoMigrate(context.Background(), models...); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
-	}
-	return nil
+	return migrationError(kn.migrator.AutoMigrate(context.Background(), models...))
 }
 
 // AutoMigrateWithOptions allows enabling destructive ops (e.g., drop columns)
@@ -156,10 +125,14 @@ func (kn *KintsNorm) AutoMigrateWithOptions(ctx context.Context, opts migration.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := kn.migrator.AutoMigrateWithOptions(ctx, opts, models...); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
+	return migrationError(kn.migrator.AutoMigrateWithOptions(ctx, opts, models...))
+}
+
+func migrationError(err error) error {
+	if err == nil {
+		return nil
 	}
-	return nil
+	return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
 }
 
 // MigrateUpDir applies pending .up.sql migrations from a directory
@@ -167,10 +140,7 @@ func (kn *KintsNorm) MigrateUpDir(ctx context.Context, dir string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := kn.migrator.MigrateUpDir(ctx, dir); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
-	}
-	return nil
+	return migrationError(kn.migrator.MigrateUpDir(ctx, dir))
 }
 
 // MigrateDownDir rolls back the last N migrations using .down.sql files
@@ -178,10 +148,7 @@ func (kn *KintsNorm) MigrateDownDir(ctx context.Context, dir string, steps int) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := kn.migrator.MigrateDownDir(ctx, dir, steps); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
-	}
-	return nil
+	return migrationError(kn.migrator.MigrateDownDir(ctx, dir, steps))
 }
 
 // SetManualMigrationOptions configures safety gates for manual file-based migrations
@@ -194,10 +161,7 @@ func (kn *KintsNorm) MigrateUpGo(ctx context.Context, registry *migration.GoMigr
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := kn.migrator.MigrateUpGo(ctx, registry); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
-	}
-	return nil
+	return migrationError(kn.migrator.MigrateUpGo(ctx, registry))
 }
 
 // MigrateDownGo rolls back the last N Go-based migrations
@@ -205,10 +169,7 @@ func (kn *KintsNorm) MigrateDownGo(ctx context.Context, registry *migration.GoMi
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := kn.migrator.MigrateDownGo(ctx, registry, steps); err != nil {
-		return &ORMError{Code: ErrCodeMigration, Message: err.Error(), Internal: err}
-	}
-	return nil
+	return migrationError(kn.migrator.MigrateDownGo(ctx, registry, steps))
 }
 
 // Close gracefully closes the connection pool
@@ -246,11 +207,5 @@ func (kn *KintsNorm) ReadPool() *pgxpool.Pool {
 
 // QueryRead uses the read pool for building queries (falls back to primary)
 func (kn *KintsNorm) QueryRead() *QueryBuilder {
-	qb := kn.Query()
-	exec := dbExecuter(kn.ReadPool())
-	if kn.breaker != nil {
-		exec = breakerExecuter{kn: kn, exec: exec}
-	}
-	qb.exec = exec
-	return qb
+	return kn.Query().UseReadPool()
 }

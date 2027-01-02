@@ -29,6 +29,7 @@ func TestReadPool_QueryReadUsesReadPool(t *testing.T) {
 
 	cfg := &kintsnorm.Config{
 		Host:               host,
+		Port:               atoiPort(t, port),
 		Database:           db,
 		Username:           user,
 		Password:           pass,

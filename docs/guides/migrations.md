@@ -15,6 +15,13 @@ if err := db.AutoMigrate(&User{}, &Profile{}); err != nil { /* handle */ }
 if err := db.AutoMigrateWithOptions(ctx, migration.ApplyOptions{AllowDropColumns: true}, &User{}); err != nil { /* handle */ }
 ```
 
+`AutoMigrate` plans and applies under a lock, so several instances may start at the same time. It only creates, adds and renames. Each option allows one kind of drop, and only for what the models do not declare:
+
+- `AllowDropColumns`: columns of model tables.
+- `AllowDropIndexes`: indexes of model tables whose name starts with `idx_`. An index that changes between unique and not unique is recreated, too.
+- `AllowDropConstraints`: foreign keys of model tables whose name starts with `fk_`.
+- `AllowDropTables`: every table in the `public` schema without a model, except `schema_migrations`.
+
 File-based example:
 
 ```go
@@ -27,12 +34,14 @@ if err := db.MigrateDownDir(ctx, "./migrations", 1); err != nil { /* handle */ }
 db.SetManualMigrationOptions(migration.ManualOptions{AllowTableDrop: false, AllowColumnDrop: false})
 ```
 
+A file is sent to the server as it is, so function bodies and quoted semicolons are fine. All pending files run in one transaction: a statement that fails undoes them all. Two files with the same version and direction are an error.
+
+The safety gate refuses a down file that drops a table or column, with or without the word `COLUMN`, also inside a `DO` block. It guards against accidents; it does not look into functions that the file calls, and `DROP SCHEMA ... CASCADE` passes.
+
 Preview a plan:
 
 ```go
 mig := migration.NewMigrator(db.Pool())
 plan, err := mig.Plan(ctx, &User{}, &Profile{})
-_ = plan
+fmt.Print(migration.FormatPlan(plan))
 ```
-
-

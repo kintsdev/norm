@@ -2,14 +2,16 @@ package norm
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	core "github.com/kintsdev/norm/internal/core"
 	sqlutil "github.com/kintsdev/norm/internal/sqlutil"
 )
@@ -18,6 +20,7 @@ import (
 type QueryBuilder struct {
 	kn      *KintsNorm
 	exec    dbExecuter
+	tx      *txImpl // set when the builder belongs to a transaction
 	table   string
 	columns []string
 	joins   []string
@@ -63,19 +66,8 @@ const (
 	qbSoftModeOnlyTrashed
 )
 
-// Query creates a new query builder
-func (kn *KintsNorm) Query() *QueryBuilder {
-	// If read pool is configured, route reads automatically using routingExecuter
-	if kn.readPool != nil {
-		exec := dbExecuter(routingExecuter{kn: kn})
-		return &QueryBuilder{kn: kn, exec: exec}
-	}
-	exec := dbExecuter(kn.pool)
-	if kn.breaker != nil {
-		exec = breakerExecuter{kn: kn, exec: exec}
-	}
-	return &QueryBuilder{kn: kn, exec: exec}
-}
+// Query creates a new query builder. Reads go to the read pool when one is configured.
+func (kn *KintsNorm) Query() *QueryBuilder { return &QueryBuilder{kn: kn, exec: kn.executer()} }
 
 // Model initializes a new query builder and sets its table name inferred from the provided model type.
 // Usage: kn.Model(&User{}).Where("id = ?", 1).First(ctx, &u)
@@ -88,7 +80,7 @@ func (kn *KintsNorm) Model(model any) *QueryBuilder {
 func QuoteIdentifier(identifier string) string {
 	// escape existing double quotes by doubling them
 	esc := strings.ReplaceAll(identifier, "\"", "\"\"")
-	return fmt.Sprintf("\"%s\"", esc)
+	return `"` + esc + `"`
 }
 
 // quoteQualified handles schema-qualified names by quoting each part separated by '.'
@@ -128,13 +120,14 @@ func (qb *QueryBuilder) SelectQI(columns ...string) *QueryBuilder {
 	return qb
 }
 
-// UsePrimary routes subsequent calls (Query/Find/First/Last) through the primary pool (overrides auto read routing)
-func (qb *QueryBuilder) UsePrimary() *QueryBuilder {
-	exec := dbExecuter(qb.kn.pool)
-	if qb.kn.breaker != nil {
-		exec = breakerExecuter{kn: qb.kn, exec: exec}
+// UsePrimary routes subsequent calls (Query/Find/First/Last) through the primary pool (overrides auto read routing).
+// A builder of a transaction stays on the transaction.
+func (qb *QueryBuilder) UsePrimary() *QueryBuilder { return qb.usePool(qb.kn.pool) }
+
+func (qb *QueryBuilder) usePool(pool *pgxpool.Pool) *QueryBuilder {
+	if qb.tx == nil {
+		qb.exec = qb.kn.guard(pool)
 	}
-	qb.exec = exec
 	return qb
 }
 
@@ -144,16 +137,10 @@ func (qb *QueryBuilder) Debug() *QueryBuilder {
 	return qb
 }
 
-// UseReadPool forces using the read pool for reads even if no auto routing is enabled
+// UseReadPool forces using the read pool for reads even if no auto routing is enabled.
+// A builder of a transaction stays on the transaction.
 // Note: Do not use this for writes; Exec/insert/update/delete should go to primary
-func (qb *QueryBuilder) UseReadPool() *QueryBuilder {
-	exec := dbExecuter(qb.kn.ReadPool())
-	if qb.kn.breaker != nil {
-		exec = breakerExecuter{kn: qb.kn, exec: exec}
-	}
-	qb.exec = exec
-	return qb
-}
+func (qb *QueryBuilder) UseReadPool() *QueryBuilder { return qb.usePool(qb.kn.ReadPool()) }
 
 func (qb *QueryBuilder) Table(name string) *QueryBuilder {
 	qb.table = name
@@ -163,7 +150,8 @@ func (qb *QueryBuilder) Table(name string) *QueryBuilder {
 }
 
 // Model sets the table name by inferring it from a provided model type/value.
-// It follows the same convention used by the repository: snake_case(type name) + "s".
+// It follows the same convention used by the repository: the model's TableName method if it has one,
+// otherwise snake_case(type name) + "s".
 // Examples:
 //
 //	qb.Model(&User{})
@@ -173,12 +161,23 @@ func (qb *QueryBuilder) Model(model any) *QueryBuilder {
 	if t == nil {
 		return qb
 	}
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	if core.Deref(t).Kind() != reflect.Struct {
+		qb.setError(fmt.Errorf("model must be a struct, not %s", t))
+		return qb
 	}
-	qb.table = core.ToSnakeCase(t.Name()) + "s"
-	qb.modelHasSoftDelete = core.ModelHasSoftDelete(t)
+	qb.table = tableName(t)
+	qb.modelHasSoftDelete = core.StructMapper(t).HasSoftDelete
 	return qb
+}
+
+// tableName returns the table of a model type as SQL. A name from TableName() is quoted as one
+// identifier, like AutoMigrate does.
+func tableName(t reflect.Type) string {
+	name, custom := core.TableName(t)
+	if custom {
+		return QuoteIdentifier(name)
+	}
+	return name
 }
 
 func (qb *QueryBuilder) Select(columns ...string) *QueryBuilder {
@@ -220,10 +219,24 @@ func (qb *QueryBuilder) CrossJoin(table string) *QueryBuilder {
 	return qb
 }
 
+// Where adds a condition with '?' placeholders. They are numbered here, after the args of earlier
+// conditions, so Where and WhereNamed can be mixed in any order. Write "??" for a literal '?'.
 func (qb *QueryBuilder) Where(condition string, args ...any) *QueryBuilder {
-	qb.wheres = append(qb.wheres, condition)
+	qb.wheres = append(qb.wheres, qb.bind(condition, len(qb.args)+1, args))
 	qb.args = append(qb.args, args...)
 	return qb
+}
+
+// bind numbers the '?' placeholders of an SQL fragment from start on
+func (qb *QueryBuilder) bind(sql string, start int, args []any) string {
+	if len(args) == 0 {
+		return sqlutil.UnescapeQMarks(sql)
+	}
+	converted, n := sqlutil.ConvertQMarks(sql, start)
+	if n > len(args) {
+		qb.setError(fmt.Errorf("%d placeholders but %d arguments in %q (write ?? for a literal question mark)", n, len(args), sql))
+	}
+	return converted
 }
 
 // WhereNamed adds a WHERE clause with named parameters, converting :name to $n and appending args by map order
@@ -233,7 +246,7 @@ func (qb *QueryBuilder) WhereNamed(condition string, namedArgs map[string]any) *
 		qb.setError(err)
 		return qb
 	}
-	qb.wheres = append(qb.wheres, conv)
+	qb.wheres = append(qb.wheres, sqlutil.RenumberPlaceholders(conv, len(qb.args)))
 	qb.args = append(qb.args, ordered...)
 	return qb
 }
@@ -255,7 +268,7 @@ func (qb *QueryBuilder) Before(column string, value any) *QueryBuilder {
 }
 
 func (qb *QueryBuilder) Raw(sql string, args ...any) *QueryBuilder {
-	qb.raw = sqlutil.ConvertQMarksToPgPlaceholders(sql)
+	qb.raw = qb.bind(sql, 1, args)
 	qb.args = append(qb.args, args...)
 	qb.isRaw = true
 	return qb
@@ -308,13 +321,6 @@ func (qb *QueryBuilder) setError(err error) {
 	qb.err = &ORMError{Code: ErrCodeValidation, Message: err.Error(), Internal: err}
 }
 
-func (qb *QueryBuilder) queryError() error {
-	if qb == nil {
-		return nil
-	}
-	return qb.err
-}
-
 func quoteIdentifiers(names []string) []string {
 	if len(names) == 0 {
 		return nil
@@ -336,6 +342,7 @@ func (qb *QueryBuilder) buildSelect() (string, []any) {
 		cols = strings.Join(qb.columns, ", ")
 	}
 	var sb strings.Builder
+	sb.Grow(len(cols) + len(qb.table) + 128) // enough for most queries
 	sb.WriteString("SELECT ")
 	sb.WriteString(cols)
 	sb.WriteString(" FROM ")
@@ -344,37 +351,21 @@ func (qb *QueryBuilder) buildSelect() (string, []any) {
 		sb.WriteString(" ")
 		sb.WriteString(strings.Join(qb.joins, " "))
 	}
-	// collect where clauses including default soft-delete scoping for Model-based queries
-	whereClauses := make([]string, 0, len(qb.wheres)+1)
-	whereClauses = append(whereClauses, qb.wheres...)
+	conditions := slices.Clip(qb.wheres) // so that append copies
 	if qb.modelHasSoftDelete {
 		switch qb.qbSoftMode {
 		case qbSoftModeOnlyTrashed:
-			whereClauses = append(whereClauses, "deleted_at IS NOT NULL")
-		case qbSoftModeWithTrashed:
-			// no default filter
-		default:
-			whereClauses = append(whereClauses, "deleted_at IS NULL")
+			conditions = append(conditions, "deleted_at IS NOT NULL")
+		case qbSoftModeDefault:
+			conditions = append(conditions, "deleted_at IS NULL")
 		}
 	}
-	if len(whereClauses) > 0 {
-		sb.WriteString(" WHERE ")
-		where := strings.Join(whereClauses, " AND ")
-		where = sqlutil.ConvertQMarksToPgPlaceholders(where)
-		sb.WriteString(where)
-	}
-	args := append([]any(nil), qb.args...)
-	// keyset
-	keyset, keysetArgs := qb.buildKeysetPredicate(len(args))
-	if keyset != "" {
-		if len(whereClauses) == 0 {
-			sb.WriteString(" WHERE ")
-		} else {
-			sb.WriteString(" AND ")
-		}
-		sb.WriteString(keyset)
+	args := slices.Clip(qb.args)
+	if keyset, keysetArgs := qb.buildKeysetPredicate(len(args)); keyset != "" {
+		conditions = append(conditions, keyset)
 		args = append(args, keysetArgs...)
 	}
+	writeWhere(&sb, conditions)
 	if qb.orderBy != "" {
 		sb.WriteString(" ORDER BY ")
 		sb.WriteString(qb.orderBy)
@@ -390,212 +381,247 @@ func (qb *QueryBuilder) buildSelect() (string, []any) {
 	return sb.String(), args
 }
 
+func whereSQL(conditions []string) string {
+	var sb strings.Builder
+	writeWhere(&sb, conditions)
+	return sb.String()
+}
+
+// writeWhere joins conditions with AND. One that may contain an OR is put in parentheses, because AND
+// binds tighter and would leave a part of it outside of the other conditions.
+func writeWhere(sb *strings.Builder, conditions []string) {
+	for i, c := range conditions {
+		if i == 0 {
+			sb.WriteString(" WHERE ")
+		} else {
+			sb.WriteString(" AND ")
+		}
+		if len(conditions) > 1 && strings.Contains(strings.ToLower(c), "or") {
+			c = "(" + c + ")"
+		}
+		sb.WriteString(c)
+	}
+}
+
 // addTypeCastsToPlaceholders appends ::PGTYPE to $n placeholders based on arg types when not already cast
 func addTypeCastsToPlaceholders(sql string, args []any) string {
 	if len(args) == 0 {
 		return sql
 	}
-	var sb strings.Builder
-	sb.Grow(len(sql) + len(args)*12)
-	i := 0
-	for i < len(sql) {
-		if sql[i] == '$' && i+1 < len(sql) && sql[i+1] >= '1' && sql[i+1] <= '9' {
-			// parse placeholder number
-			j := i + 1
-			for j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			num, _ := strconv.Atoi(sql[i+1 : j])
-			sb.WriteString(sql[i:j])
-			// check if already cast (followed by "::")
-			if j+1 < len(sql) && sql[j] == ':' && sql[j+1] == ':' {
-				// already has a type cast, don't add another
-			} else if num >= 1 && num <= len(args) {
-				sb.WriteString("::")
-				sb.WriteString(pgTypeForArg(args[num-1]))
-			}
-			i = j
-		} else {
-			sb.WriteByte(sql[i])
-			i++
+	return sqlutil.RewritePlaceholders(sql, func(out *strings.Builder, n int, rest string) {
+		sqlutil.WritePlaceholder(out, n)
+		if n < 1 || n > len(args) || strings.HasPrefix(rest, "::") {
+			return
+		}
+		cast := pgTypeForArg(args[n-1])
+		if cast == "" && nextIsNullTest(rest) {
+			cast = "TEXT" // Postgres has nothing to infer a type from in "$1 IS NULL"
+		}
+		if cast != "" {
+			out.WriteString("::" + cast)
+		}
+	})
+}
+
+func nextIsNullTest(sql string) bool {
+	var next []string
+	for _, token := range sqlutil.Tokens(sql) {
+		if next = append(next, strings.ToLower(token)); len(next) == 3 {
+			break
 		}
 	}
-	return sb.String()
+	text := strings.Join(next, " ")
+	return strings.HasPrefix(text, "is null") || strings.HasPrefix(text, "is not null")
 }
 
-func pgTypeForArg(a any) string {
-	switch v := a.(type) {
-	case int8, int16, int32:
-		return "INTEGER"
-	case int, int64:
-		return "BIGINT"
-	case uint8, uint16, uint32:
-		return "INTEGER"
-	case uint, uint64:
-		return "BIGINT"
-	case float32:
-		return "REAL"
-	case float64:
-		return "DOUBLE PRECISION"
-	case bool:
-		return "BOOLEAN"
-	case time.Time:
-		return "TIMESTAMPTZ"
-	case []byte:
-		return "BYTEA"
-	case string:
-		return "TEXT"
-	default:
-		_ = v
-		return "TEXT"
+// pgTypeForArg returns the Postgres type of an argument of a built-in type, and "" for all others,
+// such as nil and slices: Postgres infers those from the context
+func pgTypeForArg(arg any) string {
+	if arg == nil {
+		return ""
 	}
+	t := core.Deref(reflect.TypeOf(arg))
+	switch {
+	case t == reflect.TypeFor[time.Time]():
+		return "TIMESTAMPTZ"
+	case t == reflect.TypeFor[[]byte]():
+		return "BYTEA"
+	case t.Kind() == reflect.String:
+		return "TEXT"
+	case t.PkgPath() != "":
+		return ""
+	}
+	switch t.Kind() {
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		return "INTEGER"
+	case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
+		return "BIGINT"
+	case reflect.Float32:
+		return "REAL"
+	case reflect.Float64:
+		return "DOUBLE PRECISION"
+	case reflect.Bool:
+		return "BOOLEAN"
+	}
+	return ""
 }
 
-// Find runs the query and scans into dest (slice pointer)
+// Find runs the query and appends the rows to dest, a pointer to a slice of structs, struct pointers
+// or map[string]any. A value that does not fit its field is an error.
 func (qb *QueryBuilder) Find(ctx context.Context, dest any) error {
-	if err := qb.queryError(); err != nil {
-		return err
+	_, err := qb.find(ctx, dest, 0)
+	return err
+}
+
+// find runs the query and appends at most limit rows (0: all) to dest. It returns their number.
+func (qb *QueryBuilder) find(ctx context.Context, dest any, limit int) (int, error) {
+	if qb.err != nil {
+		return 0, qb.err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// optional read-through cache
-	if qb.kn.cache != nil && qb.cacheKey != "" {
-		if data, ok, _ := qb.kn.cache.Get(ctx, qb.cacheKey); ok {
-			// Only support *[]map[string]any for now
-			if dptr, ok2 := dest.(*[]map[string]any); ok2 {
-				var cached []map[string]any
-				if err := json.Unmarshal(data, &cached); err == nil {
-					*dptr = append((*dptr)[:0], cached...)
-					return nil
-				}
-			}
-		}
-	}
 	query, args := qb.buildSelect()
-	started := time.Now()
-	rows, err := qb.exec.Query(ctx, query, args...)
-	// logging governed by global mode or forced via Debug()
-	if qb.kn != nil && qb.kn.logger != nil {
-		switch qb.kn.logMode {
-		case LogDebug, LogInfo:
-			qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
-		case LogWarn, LogError:
-			// no query-level log; errors will be logged when they occur
-		case LogSilent:
-			if qb.forceDebug {
-				qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
+	// The cache holds maps only. A transaction does not use it: what it reads may never be committed.
+	maps, ok := dest.(*[]map[string]any)
+	if !ok || maps == nil || qb.cacheKey == "" || qb.kn.cache == nil || qb.tx != nil {
+		return qb.fetch(ctx, query, args, dest, limit)
+	}
+	rows, hit := qb.cachedRows(ctx)
+	if !hit {
+		if _, err := qb.fetch(ctx, query, args, &rows, 0); err != nil {
+			return 0, err
+		}
+		if qb.cacheTTL > 0 {
+			if data, err := encodeCachedRows(rows); err == nil {
+				_ = qb.kn.cache.Set(ctx, qb.cacheKey, data, qb.cacheTTL)
 			}
 		}
 	}
-	if qb.kn.metrics != nil {
-		qb.kn.metrics.QueryDuration(time.Since(started), query)
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
 	}
-	if qb.kn != nil && qb.kn.logger != nil && qb.kn.slowQueryThreshold > 0 {
-		if dur := time.Since(started); dur > qb.kn.slowQueryThreshold {
-			fields := qb.kn.makeLogFields(ctx, query, args)
-			fields = append(fields, Field{Key: "duration_ms", Value: dur.Milliseconds()})
-			qb.kn.logger.Warn("slow_query", fields...)
-		}
-	}
-	if err != nil {
-		if qb.kn != nil && qb.kn.logger != nil {
-			if qb.kn.logMode != LogSilent || qb.forceDebug {
-				fields := qb.kn.makeLogFields(ctx, query, args)
-				fields = append(fields, Field{Key: "error", Value: err})
-				qb.kn.logger.Error("query_error", fields...)
-			}
-		}
-		return wrapPgError(err, query, args)
-	}
-	defer rows.Close()
+	*maps = append(*maps, rows...)
+	return len(rows), nil
+}
 
-	// Minimal generic scan: using pgx.Rows to map to map[string]any, if dest is *[]map[string]any
-	switch d := dest.(type) {
-	case *[]map[string]any:
-		for rows.Next() {
-			vals, err := rows.Values()
-			if err != nil {
-				return wrapPgError(err, query, args)
+func (qb *QueryBuilder) cachedRows(ctx context.Context) ([]map[string]any, bool) {
+	data, ok, err := qb.kn.cache.Get(ctx, qb.cacheKey)
+	if err != nil || !ok {
+		return nil, false
+	}
+	rows, err := decodeCachedRows(data)
+	return rows, err == nil
+}
+
+// fetch runs a statement that returns rows and appends at most limit of them (0: all) to dest
+func (qb *QueryBuilder) fetch(ctx context.Context, query string, args []any, dest any, limit int) (int, error) {
+	appendRow, err := rowAppender(dest)
+	if err != nil {
+		return 0, err
+	}
+	started := time.Now()
+	n := 0
+	rows, err := qb.exec.Query(ctx, query, args...)
+	if err == nil {
+		for err == nil && (limit == 0 || n < limit) && rows.Next() {
+			if err = appendRow(rows); err == nil {
+				n++
 			}
-			fds := rows.FieldDescriptions()
-			m := make(map[string]any, len(vals))
-			for i, v := range vals {
-				m[string(fds[i].Name)] = v
-			}
-			*d = append(*d, m)
 		}
-		if err := rows.Err(); err != nil {
-			return wrapPgError(err, query, args)
+		rows.Close()
+		if err == nil {
+			err = rows.Err() // most errors of a statement only show up here
 		}
-		// cache set for *[]map[string]any only for now
-		if qb.kn.cache != nil && qb.cacheKey != "" && qb.cacheTTL > 0 {
-			if out, err := json.Marshal(*d); err == nil {
-				_ = qb.kn.cache.Set(ctx, qb.cacheKey, out, qb.cacheTTL)
-			}
-		}
-		return nil
-	default:
-		// reflection-based slice of structs
-		rv := reflect.ValueOf(dest)
-		if rv.Kind() != reflect.Pointer || rv.Elem().Kind() != reflect.Slice {
-			return &ORMError{Code: ErrCodeValidation, Message: "dest must be pointer to slice"}
-		}
-		sliceVal := rv.Elem()
-		elemType := sliceVal.Type().Elem()
-		mapper := core.StructMapper(elemType)
-		for rows.Next() {
-			vals, err := rows.Values()
-			if err != nil {
-				return wrapPgError(err, query, args)
-			}
-			fds := rows.FieldDescriptions()
-			elemPtr := reflect.New(elemType)
-			for i, v := range vals {
-				col := strings.ToLower(string(fds[i].Name))
-				if fi, ok := mapper.FieldsByColumn[col]; ok {
-					core.SetFieldByIndex(elemPtr, fi.Index, v)
-				}
-			}
-			sliceVal.Set(reflect.Append(sliceVal, elemPtr.Elem()))
-		}
-		if err := rows.Err(); err != nil {
-			return wrapPgError(err, query, args)
-		}
-		// optional cache disabled for struct slices in minimal hook
-		return nil
+	}
+	qb.observe(ctx, "query", query, args, started, err)
+	return n, wrapPgError(err, query, args)
+}
+
+// run executes a statement that returns no rows and then drops the cache keys that it makes stale
+func (qb *QueryBuilder) run(ctx context.Context, query string, args []any) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	started := time.Now()
+	tag, err := qb.exec.Exec(ctx, query, args...)
+	qb.observe(ctx, "exec", query, args, started, err)
+	if err != nil {
+		return 0, wrapPgError(err, query, args)
+	}
+	qb.invalidateKeys(ctx)
+	return tag.RowsAffected(), nil
+}
+
+// runReturning is run for statements with RETURNING
+func (qb *QueryBuilder) runReturning(ctx context.Context, query string, args []any, dest any) (int64, error) {
+	if maps, ok := dest.(*[]map[string]any); !ok || maps == nil {
+		return 0, &ORMError{Code: ErrCodeValidation, Message: "dest must be *[]map[string]any for RETURNING"}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	n, err := qb.fetch(ctx, query, args, dest, 0)
+	if err != nil {
+		return int64(n), err
+	}
+	qb.invalidateKeys(ctx)
+	return int64(n), nil
+}
+
+// invalidateKeys drops the keys of WithInvalidateKeys, in a transaction only once it has committed
+func (qb *QueryBuilder) invalidateKeys(ctx context.Context) {
+	if qb.tx != nil {
+		qb.tx.invalidate = append(qb.tx.invalidate, qb.invalidate...)
+		return
+	}
+	qb.kn.invalidateCache(ctx, qb.invalidate)
+}
+
+// observe logs a finished statement and reports its duration. kind is "query" or "exec".
+func (qb *QueryBuilder) observe(ctx context.Context, kind, query string, args []any, started time.Time, err error) {
+	elapsed := time.Since(started)
+	kn := qb.kn
+	if kn.metrics != nil {
+		kn.metrics.QueryDuration(elapsed, query)
+	}
+	// logging governed by global mode or forced via Debug()
+	debug := qb.forceDebug || kn.logMode >= LogInfo
+	slow := kn.slowQueryThreshold > 0 && elapsed > kn.slowQueryThreshold
+	failed := err != nil && (qb.forceDebug || kn.logMode != LogSilent)
+	if kn.logger == nil || !debug && !slow && !failed {
+		return
+	}
+	fields := kn.makeLogFields(ctx, query, args)
+	if debug {
+		kn.logger.Debug(kind, fields...)
+	}
+	if slow {
+		kn.logger.Warn("slow_"+kind, slices.Concat(fields, []Field{{Key: "duration_ms", Value: elapsed.Milliseconds()}})...)
+	}
+	if failed {
+		kn.logger.Error(kind+"_error", slices.Concat(fields, []Field{{Key: "error", Value: err}})...)
 	}
 }
 
 // First applies LIMIT 1 and scans the first row into dest (pointer to struct or *[]map[string]any with length 1)
 func (qb *QueryBuilder) First(ctx context.Context, dest any) error {
 	qb.limit = 1
-	// If dest is pointer to struct, we scan into slice then copy
-	rv := reflect.ValueOf(dest)
-	if rv.Kind() == reflect.Pointer && rv.Elem().Kind() == reflect.Struct {
-		// create a slice of the struct type
-		sliceType := reflect.SliceOf(rv.Elem().Type())
-		tmp := reflect.New(sliceType).Interface()
-		if err := qb.Find(ctx, tmp); err != nil {
-			return err
-		}
-		sl := reflect.ValueOf(tmp).Elem()
-		if sl.Len() == 0 {
-			return &ORMError{Code: ErrCodeNotFound, Message: "not found"}
-		}
-		rv.Elem().Set(sl.Index(0))
-		return nil
+	target := reflect.ValueOf(dest)
+	isStruct := target.Kind() == reflect.Pointer && target.Elem().Kind() == reflect.Struct
+	rows := dest
+	if isStruct {
+		rows = reflect.New(reflect.SliceOf(target.Elem().Type())).Interface()
 	}
-	// Fallback to normal find
-	if err := qb.Find(ctx, dest); err != nil {
+	n, err := qb.find(ctx, rows, 1)
+	if err != nil {
 		return err
 	}
-	// Validate at least one row
-	switch d := dest.(type) {
-	case *[]map[string]any:
-		if len(*d) == 0 {
-			return &ORMError{Code: ErrCodeNotFound, Message: "not found"}
-		}
+	if n == 0 {
+		return &ORMError{Code: ErrCodeNotFound, Message: "not found"}
+	}
+	if isStruct {
+		target.Elem().Set(reflect.ValueOf(rows).Elem().Index(0))
 	}
 	return nil
 }
@@ -605,100 +631,32 @@ func (qb *QueryBuilder) Last(ctx context.Context, dest any) error {
 	if strings.TrimSpace(qb.orderBy) == "" {
 		return &ORMError{Code: ErrCodeValidation, Message: "Last requires OrderBy to be set"}
 	}
-	// Invert ordering direction by toggling ASC<->DESC for the last
-	ob := strings.TrimSpace(qb.orderBy)
-	lower := strings.ToLower(ob)
-	if strings.HasSuffix(lower, " asc") {
-		qb.orderBy = strings.TrimSpace(ob[:len(ob)-4]) + " DESC"
-	} else if strings.HasSuffix(lower, " desc") {
-		qb.orderBy = strings.TrimSpace(ob[:len(ob)-5]) + " ASC"
-	} else {
-		qb.orderBy = ob + " DESC"
+	terms := parseOrderBy(qb.orderBy)
+	reversed := make([]string, len(terms))
+	for i, t := range terms {
+		reversed[i] = t.reverse()
 	}
-	qb.limit = 1
+	qb.orderBy = strings.Join(reversed, ", ")
 	return qb.First(ctx, dest)
 }
 
 // buildDelete builds a DELETE statement from the current builder state
 func (qb *QueryBuilder) buildDelete() (string, []any) {
-	// Hard delete path remains the same
 	if qb.deleteHard {
-		var sb strings.Builder
-		sb.WriteString("DELETE FROM ")
-		sb.WriteString(qb.table)
-		if len(qb.wheres) > 0 {
-			sb.WriteString(" WHERE ")
-			where := strings.Join(qb.wheres, " AND ")
-			where = sqlutil.ConvertQMarksToPgPlaceholders(where)
-			sb.WriteString(where)
-		}
-		return sb.String(), qb.args
+		return "DELETE FROM " + qb.table + whereSQL(qb.wheres), qb.args
 	}
-
-	// Default: soft delete by setting deleted_at
-	var sb strings.Builder
-	sb.WriteString("UPDATE ")
-	sb.WriteString(qb.table)
-	sb.WriteString(" SET deleted_at = NOW()")
-	// where clauses + guard to avoid re-deleting already deleted rows
-	if len(qb.wheres) > 0 {
-		sb.WriteString(" WHERE ")
-		where := strings.Join(qb.wheres, " AND ")
-		where = sqlutil.ConvertQMarksToPgPlaceholders(where)
-		sb.WriteString(where)
-		sb.WriteString(" AND deleted_at IS NULL")
-	} else {
-		sb.WriteString(" WHERE deleted_at IS NULL")
-	}
-	return sb.String(), qb.args
+	// Default: soft delete by setting deleted_at, with a guard to avoid re-deleting already deleted rows
+	conditions := append(slices.Clone(qb.wheres), "deleted_at IS NULL")
+	return "UPDATE " + qb.table + " SET deleted_at = NOW()" + whereSQL(conditions), qb.args
 }
 
 // Delete executes a DELETE FROM ... WHERE ... and returns rows affected
 func (qb *QueryBuilder) Delete(ctx context.Context) (int64, error) {
-	if err := qb.queryError(); err != nil {
-		return 0, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
+	if qb.err != nil {
+		return 0, qb.err
 	}
 	query, args := qb.buildDelete()
-	started := time.Now()
-	tag, err := qb.exec.Exec(ctx, query, args...)
-	if qb.kn != nil && qb.kn.logger != nil {
-		switch qb.kn.logMode {
-		case LogDebug, LogInfo:
-			qb.kn.logger.Debug("exec", qb.kn.makeLogFields(ctx, query, args)...)
-		case LogWarn, LogError:
-		case LogSilent:
-			if qb.forceDebug {
-				qb.kn.logger.Debug("exec", qb.kn.makeLogFields(ctx, query, args)...)
-			}
-		}
-	}
-	if qb.kn.metrics != nil {
-		qb.kn.metrics.QueryDuration(time.Since(started), query)
-	}
-	if qb.kn != nil && qb.kn.logger != nil && qb.kn.slowQueryThreshold > 0 {
-		if dur := time.Since(started); dur > qb.kn.slowQueryThreshold {
-			fields := qb.kn.makeLogFields(ctx, query, args)
-			fields = append(fields, Field{Key: "duration_ms", Value: dur.Milliseconds()})
-			qb.kn.logger.Warn("slow_exec", fields...)
-		}
-	}
-	if err != nil {
-		if qb.kn != nil && qb.kn.logger != nil {
-			if qb.kn.logMode != LogSilent || qb.forceDebug {
-				fields := qb.kn.makeLogFields(ctx, query, args)
-				fields = append(fields, Field{Key: "error", Value: err})
-				qb.kn.logger.Error("exec_error", fields...)
-			}
-		}
-		return 0, wrapPgError(err, query, args)
-	}
-	if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-		_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-	}
-	return int64(tag.RowsAffected()), nil
+	return qb.run(ctx, query, args)
 }
 
 // HardDelete opts into hard delete for this builder chain
@@ -707,54 +665,16 @@ func (qb *QueryBuilder) HardDelete() *QueryBuilder {
 	return qb
 }
 
-// convert '?' placeholders to $1, $2... used by pgx
-// moved to internal/sqlutil
-
 // Exec executes a raw statement
 func (qb *QueryBuilder) Exec(ctx context.Context) error {
-	if err := qb.queryError(); err != nil {
-		return err
+	if qb.err != nil {
+		return qb.err
 	}
 	if !qb.isRaw {
 		return errors.New("Exec only allowed with Raw query")
 	}
-	started := time.Now()
-	_, err := qb.exec.Exec(ctx, qb.raw, qb.args...)
-	if qb.kn != nil && qb.kn.logger != nil {
-		switch qb.kn.logMode {
-		case LogDebug, LogInfo:
-			qb.kn.logger.Debug("exec", qb.kn.makeLogFields(ctx, qb.raw, qb.args)...)
-		case LogWarn, LogError:
-		case LogSilent:
-			if qb.forceDebug {
-				qb.kn.logger.Debug("exec", qb.kn.makeLogFields(ctx, qb.raw, qb.args)...)
-			}
-		}
-	}
-	if qb.kn.metrics != nil {
-		qb.kn.metrics.QueryDuration(time.Since(started), qb.raw)
-	}
-	if qb.kn != nil && qb.kn.logger != nil && qb.kn.slowQueryThreshold > 0 {
-		if dur := time.Since(started); dur > qb.kn.slowQueryThreshold {
-			fields := qb.kn.makeLogFields(ctx, qb.raw, qb.args)
-			fields = append(fields, Field{Key: "duration_ms", Value: dur.Milliseconds()})
-			qb.kn.logger.Warn("slow_exec", fields...)
-		}
-	}
-	if err != nil {
-		if qb.kn != nil && qb.kn.logger != nil {
-			if qb.kn.logMode != LogSilent || qb.forceDebug {
-				fields := qb.kn.makeLogFields(ctx, qb.raw, qb.args)
-				fields = append(fields, Field{Key: "error", Value: err})
-				qb.kn.logger.Error("exec_error", fields...)
-			}
-		}
-		return wrapPgError(err, qb.raw, qb.args)
-	}
-	if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-		_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-	}
-	return nil
+	_, err := qb.run(ctx, qb.raw, qb.args)
+	return err
 }
 
 // Insert builder
@@ -774,7 +694,7 @@ func (qb *QueryBuilder) ValuesRows(rows [][]any) *QueryBuilder {
 func (qb *QueryBuilder) Returning(cols ...string) *QueryBuilder  { qb.returningCols = cols; return qb }
 func (qb *QueryBuilder) OnConflict(cols ...string) *QueryBuilder { qb.conflictCols = cols; return qb }
 func (qb *QueryBuilder) DoUpdateSet(setExpr string, args ...any) *QueryBuilder {
-	qb.updateSetExpr = setExpr
+	qb.updateSetExpr = qb.bind(setExpr, 1, args)
 	qb.updateSetArgs = args
 	return qb
 }
@@ -818,12 +738,8 @@ func (qb *QueryBuilder) buildInsert() (string, []any) {
 		sb.WriteString(") ")
 		if qb.updateSetExpr != "" {
 			sb.WriteString("DO UPDATE SET ")
-			// convert ? to $n and renumber placeholders to continue after insert args
-			set := sqlutil.ConvertQMarksToPgPlaceholders(qb.updateSetExpr)
-			countQ := strings.Count(qb.updateSetExpr, "?")
-			replaced := sqlutil.RenumberPlaceholders(set, argIdx-1)
-			argIdx += countQ
-			sb.WriteString(replaced)
+			// continue numbering after the insert args
+			sb.WriteString(sqlutil.RenumberPlaceholders(qb.updateSetExpr, len(args)))
 			args = append(args, qb.updateSetArgs...)
 		} else {
 			sb.WriteString("DO NOTHING")
@@ -836,107 +752,25 @@ func (qb *QueryBuilder) buildInsert() (string, []any) {
 	return sb.String(), args
 }
 
+// ExecInsert runs the insert. With Returning, dest must be *[]map[string]any.
 func (qb *QueryBuilder) ExecInsert(ctx context.Context, dest any) (int64, error) {
-	if err := qb.queryError(); err != nil {
-		return 0, err
+	if qb.err != nil {
+		return 0, qb.err
 	}
 	if qb.op != "insert" {
 		return 0, errors.New("not an insert operation")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	query, args := qb.buildInsert()
-	if len(qb.returningCols) == 0 {
-		started := time.Now()
-		tag, err := qb.exec.Exec(ctx, query, args...)
-		if qb.kn != nil && qb.kn.logger != nil {
-			switch qb.kn.logMode {
-			case LogDebug, LogInfo:
-				qb.kn.logger.Debug("exec", Field{Key: "sql", Value: query}, Field{Key: "args", Value: args}, Field{Key: "stmt", Value: inlineSQL(query, args)})
-			case LogWarn, LogError:
-			case LogSilent:
-				if qb.forceDebug {
-					qb.kn.logger.Debug("exec", Field{Key: "sql", Value: query}, Field{Key: "args", Value: args}, Field{Key: "stmt", Value: inlineSQL(query, args)})
-				}
-			}
-		}
-		if qb.kn.metrics != nil {
-			qb.kn.metrics.QueryDuration(time.Since(started), query)
-		}
-		if err != nil {
-			if qb.kn != nil && qb.kn.logger != nil {
-				if qb.kn.logMode != LogSilent || qb.forceDebug {
-					qb.kn.logger.Error("exec_error", Field{Key: "sql", Value: query}, Field{Key: "args", Value: args}, Field{Key: "error", Value: err})
-				}
-			}
-			return 0, wrapPgError(err, query, args)
-		}
-		if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-			_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-		}
-		return int64(tag.RowsAffected()), nil
+	if len(qb.returningCols) > 0 {
+		return qb.runReturning(ctx, query, args, dest)
 	}
-	// RETURNING path: scan into dest like Find
-	started := time.Now()
-	rows, err := qb.exec.Query(ctx, query, args...)
-	if qb.kn != nil && qb.kn.logger != nil {
-		switch qb.kn.logMode {
-		case LogDebug, LogInfo:
-			qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
-		case LogWarn, LogError:
-		case LogSilent:
-			if qb.forceDebug {
-				qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
-			}
-		}
-	}
-	if qb.kn.metrics != nil {
-		qb.kn.metrics.QueryDuration(time.Since(started), query)
-	}
-	if err != nil {
-		if qb.kn != nil && qb.kn.logger != nil {
-			if qb.kn.logMode != LogSilent || qb.forceDebug {
-				fields := qb.kn.makeLogFields(ctx, query, args)
-				fields = append(fields, Field{Key: "error", Value: err})
-				qb.kn.logger.Error("query_error", fields...)
-			}
-		}
-		return 0, wrapPgError(err, query, args)
-	}
-	defer rows.Close()
-	switch d := dest.(type) {
-	case *[]map[string]any:
-		var count int64
-		for rows.Next() {
-			vals, err := rows.Values()
-			if err != nil {
-				return count, err
-			}
-			fds := rows.FieldDescriptions()
-			m := make(map[string]any, len(vals))
-			for i, v := range vals {
-				m[string(fds[i].Name)] = v
-			}
-			*d = append(*d, m)
-			count++
-		}
-		if err := rows.Err(); err != nil {
-			return count, err
-		}
-		if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-			_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-		}
-		return count, nil
-	default:
-		return 0, &ORMError{Code: ErrCodeValidation, Message: "dest must be *[]map[string]any for RETURNING"}
-	}
+	return qb.run(ctx, query, args)
 }
 
 // Update builder (simple form): provide SET expr and args
 func (qb *QueryBuilder) Set(setExpr string, args ...any) *QueryBuilder {
 	qb.op = "update"
-	qb.updateSetExpr = setExpr
+	qb.updateSetExpr = qb.bind(setExpr, 1, args)
 	qb.updateSetArgs = args
 	return qb
 }
@@ -946,217 +780,176 @@ func (qb *QueryBuilder) buildUpdate() (string, []any) {
 	sb.WriteString("UPDATE ")
 	sb.WriteString(qb.table)
 	sb.WriteString(" SET ")
-	// convert ? placeholders in SET expression to $1, $2, ...
-	set := sqlutil.ConvertQMarksToPgPlaceholders(qb.updateSetExpr)
-	args := make([]any, 0)
-	countQ := strings.Count(qb.updateSetExpr, "?")
-	sb.WriteString(set)
-	args = append(args, qb.updateSetArgs...)
-	if len(qb.wheres) > 0 {
-		sb.WriteString(" WHERE ")
-		where := strings.Join(qb.wheres, " AND ")
-		// Convert ? and renumber to continue after SET placeholders (single pass, handles >9 correctly)
-		whereConv := sqlutil.RenumberPlaceholders(sqlutil.ConvertQMarksToPgPlaceholders(where), countQ)
-		sb.WriteString(whereConv)
-		args = append(args, qb.args...)
-	}
+	sb.WriteString(qb.updateSetExpr)
+	// continue numbering after the SET placeholders
+	sb.WriteString(sqlutil.RenumberPlaceholders(whereSQL(qb.wheres), len(qb.updateSetArgs)))
 	if len(qb.returningCols) > 0 {
 		sb.WriteString(" RETURNING ")
 		sb.WriteString(strings.Join(quoteIdentifiers(qb.returningCols), ", "))
 	}
-	return sb.String(), args
+	return sb.String(), slices.Concat(qb.updateSetArgs, qb.args)
 }
 
+// ExecUpdate runs the update. With Returning, dest must be *[]map[string]any.
 func (qb *QueryBuilder) ExecUpdate(ctx context.Context, dest any) (int64, error) {
-	if err := qb.queryError(); err != nil {
-		return 0, err
+	if qb.err != nil {
+		return 0, qb.err
 	}
 	if qb.op != "update" {
 		return 0, errors.New("not an update operation")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	query, args := qb.buildUpdate()
-	if len(qb.returningCols) == 0 {
-		started := time.Now()
-		tag, err := qb.exec.Exec(ctx, query, args...)
-		if qb.kn.metrics != nil {
-			qb.kn.metrics.QueryDuration(time.Since(started), query)
-		}
-		if err != nil {
-			return 0, wrapPgError(err, query, args)
-		}
-		if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-			_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-		}
-		return int64(tag.RowsAffected()), nil
+	if len(qb.returningCols) > 0 {
+		return qb.runReturning(ctx, query, args, dest)
 	}
-	started := time.Now()
-	rows, err := qb.exec.Query(ctx, query, args...)
-	if qb.kn != nil && qb.kn.logger != nil {
-		switch qb.kn.logMode {
-		case LogDebug, LogInfo:
-			qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
-		case LogWarn, LogError:
-		case LogSilent:
-			if qb.forceDebug {
-				qb.kn.logger.Debug("query", qb.kn.makeLogFields(ctx, query, args)...)
-			}
-		}
-	}
-	if qb.kn.metrics != nil {
-		qb.kn.metrics.QueryDuration(time.Since(started), query)
-	}
-	if err != nil {
-		if qb.kn != nil && qb.kn.logger != nil {
-			if qb.kn.logMode != LogSilent || qb.forceDebug {
-				fields := qb.kn.makeLogFields(ctx, query, args)
-				fields = append(fields, Field{Key: "error", Value: err})
-				qb.kn.logger.Error("query_error", fields...)
-			}
-		}
-		return 0, wrapPgError(err, query, args)
-	}
-	defer rows.Close()
-	switch d := dest.(type) {
-	case *[]map[string]any:
-		var count int64
-		for rows.Next() {
-			vals, err := rows.Values()
-			if err != nil {
-				return count, err
-			}
-			fds := rows.FieldDescriptions()
-			m := make(map[string]any, len(vals))
-			for i, v := range vals {
-				m[string(fds[i].Name)] = v
-			}
-			*d = append(*d, m)
-			count++
-		}
-		if err := rows.Err(); err != nil {
-			return count, err
-		}
-		if qb.kn.cache != nil && len(qb.invalidate) > 0 {
-			_ = qb.kn.cache.Invalidate(ctx, qb.invalidate...)
-		}
-		return count, nil
-	default:
-		return 0, &ORMError{Code: ErrCodeValidation, Message: "dest must be *[]map[string]any for RETURNING"}
-	}
+	return qb.run(ctx, query, args)
 }
 
-// InsertStruct inserts a struct using its `db` tags. Zero values with default: tag are skipped to allow DB defaults
+// InsertStruct inserts a struct using its `db` tags. Zero values with an auto_increment or default: tag
+// are skipped to allow DB defaults
 func (qb *QueryBuilder) InsertStruct(ctx context.Context, entity any) (int64, error) {
-	v := reflect.Indirect(reflect.ValueOf(entity))
-	t := v.Type()
-	cols := []string{}
-	row := []any{}
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" {
-			continue
-		}
-		col := f.Tag.Get("db")
-		if col == "" {
-			col = core.ToSnakeCase(f.Name)
-		}
-		// Prefer `norm` tag; fallback to legacy `orm`
-		orm := f.Tag.Get("norm")
-		if orm == "" {
-			orm = f.Tag.Get("orm")
-		}
-		low := strings.ToLower(orm)
-		if strings.Contains(low, "-") || strings.Contains(low, "ignore") {
-			continue
-		}
-		fv := v.Field(i)
-		if strings.Contains(orm, "default:") && fv.IsZero() {
-			continue
-		}
-		cols = append(cols, col)
-		row = append(row, fv.Interface())
+	v, err := structValue(entity)
+	if err != nil {
+		return 0, err
 	}
+	cols, row := insertFields(v, true)
 	return qb.Insert(cols...).Values(row...).ExecInsert(ctx, nil)
+}
+
+// structValue returns the struct that a model or a pointer to one holds
+func structValue(entity any) (reflect.Value, error) {
+	v := reflect.ValueOf(entity)
+	for v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return v, &ORMError{Code: ErrCodeValidation, Message: fmt.Sprintf("entity must be a struct or a non-nil pointer to one, not %T", entity)}
+	}
+	return v, nil
+}
+
+// insertFields returns the columns and values to insert for a struct. Zero values that the database
+// fills in are left out: those of auto_increment fields, and those of default: fields unless keep
+// names their column. An auto_increment primary key is only included when withKey is set.
+func insertFields(v reflect.Value, withKey bool, keep ...string) (cols []string, args []any) {
+	fields := core.StructMapper(v.Type()).Fields
+	cols = make([]string, 0, len(fields))
+	args = make([]any, 0, len(fields))
+	for _, f := range fields {
+		fv := v.FieldByIndex(f.Index)
+		if f.AutoIncrement && (fv.IsZero() || f.PrimaryKey && !withKey) {
+			continue
+		}
+		if f.HasDefault && fv.IsZero() && !slices.ContainsFunc(keep, func(k string) bool { return strings.EqualFold(k, f.Column) }) {
+			continue
+		}
+		cols = append(cols, f.Column)
+		args = append(args, fv.Interface())
+	}
+	return cols, args
 }
 
 // UpdateStructByPK updates a row by its primary key using `db` tags
 func (qb *QueryBuilder) UpdateStructByPK(ctx context.Context, entity any, pkColumn string) (int64, error) {
-	v := reflect.Indirect(reflect.ValueOf(entity))
-	t := v.Type()
+	v, err := structValue(entity)
+	if err != nil {
+		return 0, err
+	}
 	sets := []string{}
 	args := []any{}
 	var id any
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" {
+	for _, f := range core.StructMapper(v.Type()).Fields {
+		value := v.FieldByIndex(f.Index).Interface()
+		if strings.EqualFold(f.Column, pkColumn) {
+			id = value
 			continue
 		}
-		col := f.Tag.Get("db")
-		if col == "" {
-			col = core.ToSnakeCase(f.Name)
-		}
-		fv := v.Field(i).Interface()
-		if strings.EqualFold(col, pkColumn) {
-			id = fv
-			continue
-		}
-		sets = append(sets, fmt.Sprintf("%s = ?", quoteQualified(col)))
-		args = append(args, fv)
+		sets = append(sets, quoteQualified(f.Column)+" = ?")
+		args = append(args, value)
 	}
 	if id == nil {
 		return 0, &ORMError{Code: ErrCodeValidation, Message: "missing primary key value"}
 	}
-	qb.op = "update"
-	qb.updateSetExpr = strings.Join(sets, ", ")
-	qb.updateSetArgs = args
-	qb.Where(quoteQualified(pkColumn)+" = ?", id)
-	return qb.ExecUpdate(ctx, nil)
+	return qb.Set(strings.Join(sets, ", "), args...).Where(quoteQualified(pkColumn)+" = ?", id).ExecUpdate(ctx, nil)
 }
 
+// buildKeysetPredicate compares the After and Before columns in the direction they are ordered by
 func (qb *QueryBuilder) buildKeysetPredicate(argBase int) (string, []any) {
-	// Only handle when orderBy references the same column
-	if qb.afterColumn == "" && qb.beforeColumn == "" {
-		return "", nil
-	}
-	// detect direction
-	dir := "asc"
-	lower := strings.ToLower(qb.orderBy)
-	if strings.HasSuffix(lower, " desc") {
-		dir = "desc"
-	}
-	// apply predicates
-	var sb strings.Builder
-	if qb.afterColumn != "" {
-		cmp := ">"
-		if dir == "desc" {
-			cmp = "<"
+	var parts []string
+	var args []any
+	add := func(column, asc, desc string, value any) {
+		if column == "" {
+			return
 		}
-		sb.WriteString(quoteQualified(qb.afterColumn))
-		sb.WriteByte(' ')
-		sb.WriteString(cmp)
-		sb.WriteString(" $")
-		sb.WriteString(strconv.Itoa(argBase + 1))
-	}
-	args := make([]any, 0, 2)
-	if qb.afterColumn != "" {
-		args = append(args, qb.afterValue)
-	}
-	if qb.beforeColumn != "" {
-		if sb.Len() > 0 {
-			sb.WriteString(" AND ")
+		op := asc
+		if qb.ordersDescending(column) {
+			op = desc
 		}
-		cmp := "<"
-		if dir == "desc" {
-			cmp = ">"
-		}
-		sb.WriteString(quoteQualified(qb.beforeColumn))
-		sb.WriteByte(' ')
-		sb.WriteString(cmp)
-		sb.WriteString(" $")
-		sb.WriteString(strconv.Itoa(argBase + len(args) + 1))
-		args = append(args, qb.beforeValue)
+		args = append(args, value)
+		parts = append(parts, quoteQualified(column)+op+strconv.Itoa(argBase+len(args)))
 	}
-	return sb.String(), args
+	add(qb.afterColumn, " > $", " < $", qb.afterValue)
+	add(qb.beforeColumn, " < $", " > $", qb.beforeValue)
+	return strings.Join(parts, " AND "), args
+}
+
+// ordersDescending reports the direction of column in ORDER BY, and that of the first term when the
+// column is not there by name
+func (qb *QueryBuilder) ordersDescending(column string) bool {
+	unquoted := func(name string) string { return strings.ReplaceAll(name, `"`, "") }
+	lastPart := func(name string) string { return name[strings.LastIndexByte(name, '.')+1:] }
+	column = unquoted(column)
+	terms := parseOrderBy(qb.orderBy)
+	for _, t := range terms {
+		name := unquoted(t.expr)
+		qualified := strings.Contains(name, ".") && strings.Contains(column, ".")
+		if strings.EqualFold(name, column) || !qualified && strings.EqualFold(lastPart(name), lastPart(column)) {
+			return t.desc
+		}
+	}
+	return terms[0].desc
+}
+
+// orderTerm is one expression of an ORDER BY list
+type orderTerm struct {
+	expr  string
+	desc  bool
+	nulls string // "first", "last" or "" when not given
+}
+
+func parseOrderBy(orderBy string) []orderTerm {
+	var terms []orderTerm
+	for _, text := range sqlutil.SplitTopLevel(orderBy, ',') {
+		t := orderTerm{expr: strings.TrimSpace(text)}
+		if rest, last := cutLastWord(t.expr); last == "first" || last == "last" {
+			if expr, word := cutLastWord(rest); word == "nulls" {
+				t.expr, t.nulls = expr, last
+			}
+		}
+		if expr, direction := cutLastWord(t.expr); direction == "asc" || direction == "desc" {
+			t.expr, t.desc = expr, direction == "desc"
+		}
+		terms = append(terms, t)
+	}
+	return terms
+}
+
+// cutLastWord splits the last word, in lower case, off an expression
+func cutLastWord(s string) (rest, word string) {
+	rest = strings.TrimRightFunc(s, func(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) })
+	return strings.TrimSpace(rest), strings.ToLower(s[len(rest):])
+}
+
+func (t orderTerm) reverse() string {
+	sql := t.expr + " DESC"
+	if t.desc {
+		sql = t.expr + " ASC"
+	}
+	switch t.nulls {
+	case "first":
+		sql += " NULLS LAST"
+	case "last":
+		sql += " NULLS FIRST"
+	}
+	return sql
 }

@@ -59,8 +59,8 @@ func TestCanonicalPgType(t *testing.T) {
 func TestGenerateCreateTableSQL(t *testing.T) {
 	mi := parseModel(mUser{})
 	sqls := generateCreateTableSQL(mi)
-	if len(sqls.Statements) == 0 {
-		t.Fatalf("no stmts")
+	if sqls.Table == "" || len(sqls.Indexes) != 2 {
+		t.Fatalf("no stmts: %+v", sqls)
 	}
 }
 

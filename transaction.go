@@ -26,20 +26,22 @@ type txManager struct{ kn *KintsNorm }
 func (kn *KintsNorm) Tx() TxManager { return &txManager{kn: kn} }
 
 type txImpl struct {
-	kn *KintsNorm
-	tx pgx.Tx
+	kn         *KintsNorm
+	tx         pgx.Tx
+	invalidate []string // cache keys to drop once the transaction has committed
 }
 
 func (m *txManager) WithTransaction(ctx context.Context, fn func(tx Transaction) error) error {
-	txx, err := m.BeginTx(ctx, &TxOptions{})
+	tx, err := m.BeginTx(ctx, &TxOptions{})
 	if err != nil {
 		return err
 	}
-	if err := fn(txx); err != nil {
-		_ = txx.Rollback(ctx)
+	// runs however fn ends, also on a panic, and does nothing after a commit
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := fn(tx); err != nil {
 		return err
 	}
-	return txx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 func (m *txManager) BeginTx(ctx context.Context, opts *TxOptions) (Transaction, error) {
@@ -50,25 +52,20 @@ func (m *txManager) BeginTx(ctx context.Context, opts *TxOptions) (Transaction, 
 	return &txImpl{kn: m.kn, tx: tx}, nil
 }
 
-func (t *txImpl) Commit(ctx context.Context) error   { return t.tx.Commit(ctx) }
+func (t *txImpl) Commit(ctx context.Context) error {
+	if err := t.tx.Commit(ctx); err != nil {
+		return wrapPgError(err, "COMMIT", nil) // deferred constraints fail here
+	}
+	t.kn.invalidateCache(ctx, t.invalidate)
+	return nil
+}
+
 func (t *txImpl) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
 
 func (t *txImpl) Repository() Repository[map[string]any] {
 	return NewRepositoryWithExecutor[map[string]any](t.kn, t.tx)
 }
 
-func (t *txImpl) Exec() dbExecuter {
-	if t.kn.breaker != nil {
-		return breakerExecuter{kn: t.kn, exec: t.tx}
-	}
-	return t.tx
-}
-func (t *txImpl) Query() *QueryBuilder {
-	qb := t.kn.Query()
-	if t.kn.breaker != nil {
-		qb.exec = breakerExecuter{kn: t.kn, exec: t.tx}
-	} else {
-		qb.exec = t.tx
-	}
-	return qb
-}
+func (t *txImpl) Exec() dbExecuter { return t.kn.guard(t.tx) }
+
+func (t *txImpl) Query() *QueryBuilder { return &QueryBuilder{kn: t.kn, exec: t.Exec(), tx: t} }

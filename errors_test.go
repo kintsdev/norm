@@ -15,7 +15,7 @@ func TestWrapPgError_PassThroughAndCircuitOpen(t *testing.T) {
 		t.Fatalf("expected passthrough")
 	}
 	// circuit open
-	ce := circuitOpenErr
+	ce := errCircuitOpen
 	out := wrapPgError(ce, "q", nil)
 	oe, ok := out.(*ORMError)
 	if !ok || oe.Code != ErrCodeConnection {

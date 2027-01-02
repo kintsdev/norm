@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -53,7 +56,9 @@ func mapPgErrorCode(pgCode string) ErrorCode {
 		return ErrCodeConstraint
 	case "23502": // not_null_violation
 		return ErrCodeConstraint
-	case "23513": // exclusion_violation
+	case "23001": // restrict_violation
+		return ErrCodeConstraint
+	case "23P01": // exclusion_violation
 		return ErrCodeConstraint
 	// transaction / concurrency
 	case "40001": // serialization_failure
@@ -98,21 +103,48 @@ func wrapPgError(err error, query string, args []any) error {
 		return nil
 	}
 	// If already wrapped, return as-is
-	var oe *ORMError
-	if errors.As(err, &oe) {
+	if _, ok := errors.AsType[*ORMError](err); ok {
 		return err
 	}
-	var pgErr *pgconn.PgError
 	// detect context cancellation / deadline exceeded
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &ORMError{Code: ErrCodeTransaction, Message: err.Error(), Internal: err, Query: query, Args: args}
 	}
 	// pass through circuit breaker open error as connection error with message
-	if isCircuitOpenError(err) {
+	if errors.Is(err, errCircuitOpen) {
 		return &ORMError{Code: ErrCodeConnection, Message: fmt.Sprintf("circuit open: %v", err), Internal: err, Query: query, Args: args}
 	}
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return &ORMError{Code: mapPgErrorCode(pgErr.Code), Message: pgErr.Message, Internal: err, Query: query, Args: args}
 	}
 	return err
+}
+
+// isUnavailable reports whether err says that the database cannot be reached or cannot work, rather
+// than that it rejected a statement
+func isUnavailable(err error) bool {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code[:min(2, len(pgErr.Code))] {
+		case "08", "53", "58", "XX": // connection, resources, system and internal errors
+			return true
+		}
+		// shutdown and startup states, and a statement that ran into its timeout
+		return strings.HasPrefix(pgErr.Code, "57P0") || pgErr.Code == "57014"
+	}
+	var connectErr *pgconn.ConnectError
+	var netErr net.Error
+	return errors.As(err, &connectErr) || errors.As(err, &netErr) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) || pgconn.SafeToRetry(err)
+}
+
+// isTransient reports whether the same operation may succeed when it is tried again
+func isTransient(err error) bool {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case "40001", "40P01", "55P03": // serialization failure, deadlock, lock not available
+			return true
+		}
+	}
+	return isUnavailable(err)
 }

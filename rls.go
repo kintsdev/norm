@@ -58,37 +58,27 @@ type RLSContext struct {
 // All session vars and role are set at the beginning, and the transaction is committed or
 // rolled back at the end. This ensures RLS policies see the correct context.
 func (kn *KintsNorm) WithRLS(ctx context.Context, rls RLSContext, fn func(tx Transaction) error) error {
-	txx, err := kn.Tx().BeginTx(ctx, &TxOptions{})
-	if err != nil {
-		return err
-	}
-	exec := txx.Exec()
+	return kn.Tx().WithTransaction(ctx, func(tx Transaction) error {
+		exec := tx.Exec()
 
-	// Set role if specified
-	if rls.Role != "" {
-		query := fmt.Sprintf("SET LOCAL ROLE %s", quoteSessionValue(rls.Role))
-		if _, err := exec.Exec(ctx, query); err != nil {
-			_ = txx.Rollback(ctx)
-			return &ORMError{Code: ErrCodeInternal, Message: fmt.Sprintf("set role in tx: %s", err.Error()), Internal: err}
+		// Set role if specified
+		if rls.Role != "" {
+			query := fmt.Sprintf("SET LOCAL ROLE %s", quoteSessionValue(rls.Role))
+			if _, err := exec.Exec(ctx, query); err != nil {
+				return &ORMError{Code: ErrCodeInternal, Message: fmt.Sprintf("set role in tx: %s", err.Error()), Internal: err}
+			}
 		}
-	}
 
-	// Set session variables (using SET LOCAL so they're scoped to the transaction)
-	for key, value := range rls.SessionVars {
-		query := fmt.Sprintf("SET LOCAL %s = %s", quoteSessionKey(key), quoteSessionValue(value))
-		if _, err := exec.Exec(ctx, query); err != nil {
-			_ = txx.Rollback(ctx)
-			return &ORMError{Code: ErrCodeInternal, Message: fmt.Sprintf("set session var %s in tx: %s", key, err.Error()), Internal: err}
+		// Set session variables (using SET LOCAL so they're scoped to the transaction)
+		for key, value := range rls.SessionVars {
+			query := fmt.Sprintf("SET LOCAL %s = %s", quoteSessionKey(key), quoteSessionValue(value))
+			if _, err := exec.Exec(ctx, query); err != nil {
+				return &ORMError{Code: ErrCodeInternal, Message: fmt.Sprintf("set session var %s in tx: %s", key, err.Error()), Internal: err}
+			}
 		}
-	}
 
-	// Execute user function
-	if err := fn(txx); err != nil {
-		_ = txx.Rollback(ctx)
-		return err
-	}
-
-	return txx.Commit(ctx)
+		return fn(tx)
+	})
 }
 
 // quoteSessionKey validates and returns a safe session key (dotted identifier like app.current_user)

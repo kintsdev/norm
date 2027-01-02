@@ -15,7 +15,7 @@ type smUser struct {
 
 func TestStructMapper_PrimaryAndVersion(t *testing.T) {
 	m := StructMapper(reflect.TypeFor[smUser]())
-	if m.PrimaryColumn != "id" || !m.AutoIncrement || m.VersionColumn != "version" {
+	if len(m.PrimaryKeys) != 1 || m.PrimaryKeys[0].Column != "id" || !m.PrimaryKeys[0].AutoIncrement || m.VersionColumn != "version" || !m.HasSoftDelete {
 		t.Fatalf("mapper unexpected: %+v", m)
 	}
 	if _, ok := m.FieldsByColumn["email"]; !ok {
@@ -33,44 +33,19 @@ func TestToSnakeCase(t *testing.T) {
 	}
 }
 
-func TestSetFieldByIndexAndModelHasSoftDelete(t *testing.T) {
-	var u struct {
-		Name      string     `db:"name"`
-		When      time.Time  `db:"when"`
-		Ptr       *int       `db:"ptr"`
-		DeletedAt *time.Time `db:"deleted_at"`
-	}
-	m := StructMapper(reflect.TypeFor[struct {
-		Name      string     "db:\"name\""
-		When      time.Time  "db:\"when\""
-		Ptr       *int       "db:\"ptr\""
-		DeletedAt *time.Time "db:\"deleted_at\""
-	}]())
-	// set string
-	fi := m.FieldsByColumn["name"]
-	SetFieldByIndex(reflect.ValueOf(&u), fi.Index, "alice")
-	if u.Name != "alice" {
-		t.Fatalf("set string")
-	}
-	// set time
-	fi = m.FieldsByColumn["when"]
-	now := time.Now()
-	SetFieldByIndex(reflect.ValueOf(&u), fi.Index, now)
-	if !u.When.Equal(now) {
-		t.Fatalf("set time")
-	}
-	// nil to pointer
-	fi = m.FieldsByColumn["ptr"]
-	SetFieldByIndex(reflect.ValueOf(&u), fi.Index, nil)
-	if u.Ptr != nil {
-		t.Fatalf("nil pointer expected")
-	}
-	if !ModelHasSoftDelete(reflect.TypeFor[struct {
-		Name      string     "db:\"name\""
-		When      time.Time  "db:\"when\""
-		Ptr       *int       "db:\"ptr\""
-		DeletedAt *time.Time "db:\"deleted_at\""
-	}]()) {
-		t.Fatalf("soft delete detect")
+func TestIsIgnoredTag(t *testing.T) {
+	for tag, want := range map[string]bool{
+		"-":                          true,
+		"ignore":                     true,
+		"not_null, Ignore":           true,
+		"":                           false,
+		"default:-1":                 false,
+		"default:'a-b',not_null":     false,
+		"comment:ignore when empty":  false,
+		"index:idx-name,varchar(50)": false,
+	} {
+		if got := IsIgnoredTag(tag); got != want {
+			t.Errorf("IsIgnoredTag(%q) = %v, want %v", tag, got, want)
+		}
 	}
 }

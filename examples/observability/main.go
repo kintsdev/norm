@@ -13,6 +13,9 @@ import (
 	"github.com/kintsdev/norm"
 )
 
+// corrID is the context key of the correlation ID
+type corrID struct{}
+
 func main() {
 	ctx := context.Background()
 	cfg := &norm.Config{
@@ -32,7 +35,7 @@ func main() {
 		norm.WithLogMode(norm.LogInfo),
 		// Add correlation/request IDs and other context fields to every log line
 		norm.WithLogContextFields(func(ctx context.Context) []norm.Field {
-			if v := ctx.Value("corr_id"); v != nil {
+			if v := ctx.Value(corrID{}); v != nil {
 				return []norm.Field{{Key: "corr_id", Value: v}}
 			}
 			return nil
@@ -54,7 +57,7 @@ func main() {
 	}
 
 	// Correlation ID injected via context; appears in logs
-	ctx = context.WithValue(ctx, "corr_id", "demo-123")
+	ctx = context.WithValue(ctx, corrID{}, "demo-123")
 
 	// Fast query: params are masked; no inline stmt field generated
 	var rows []map[string]any

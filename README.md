@@ -118,7 +118,7 @@ UserID int64 `db:"user_id" norm:"not_null,fk:users(id),on_delete:cascade,fk_name
 - Creates tables/columns, composite indexes/uniques, and foreign keys (with actions)
 - Rename-safe diffs: `ALTER TABLE ... RENAME COLUMN ...`
 - Type/nullability changes produce warnings and unsafe statements
-- Transactional apply with advisory lock
+- Transactional apply with advisory lock; instances that start together wait for each other
 - Records checksums in `schema_migrations` (idempotent)
 
 Manual migrations (file-based Up/Down) and rollback support exist with safety guards; see `migration` package and tests.
@@ -127,13 +127,13 @@ Manual migrations (file-based Up/Down) and rollback support exist with safety gu
 
 - If `Config.ReadOnlyConnString` is set, a read pool is opened and `Query()` routes read queries there automatically. Writes go to primary.
 - Override per-query: `UsePrimary()` or `UseReadPool()`.
-- Retry with `RetryAttempts` and `RetryBackoff` (exponential + jitter).
+- Retry with `RetryAttempts` and `RetryBackoff` (exponential + jitter), for transient errors outside transactions.
 - Circuit breaker: `CircuitBreakerEnabled`, `CircuitFailureThreshold`, `CircuitOpenTimeout`, `CircuitHalfOpenMaxCalls`.
 
 ### Optional Cache Hooks
 
 - Provide a cache via `WithCache(cache)` (e.g., a Redis adapter)
-- Read-through: `Query().WithCacheKey(key, ttl).Find/First`
+- Read-through: `Query().WithCacheKey(key, ttl).Find/First` (skipped in transactions)
 - Invalidation: `WithInvalidateKeys(keys...).Exec/Insert/Update/Delete`
 
 ### Testing
@@ -165,7 +165,7 @@ go test -bench=. -benchmem -run=^$
 Examples (Apple M3, Go 1.22, local PG):
 
 - Placeholder conversion and builder (ns–µs level)
-  - `ConvertQMarksToPgPlaceholders`: ~250 ns/op, 208 B/op, 9 alloc/op
+  - `ConvertQMarks`: ~300 ns/op, 192 B/op, 2 alloc/op
   - `ConvertNamedToPgPlaceholders` (scalars/reuse, slice expansion): ~390–690 ns/op
   - `StructMapper` (cached): ~9 ns/op, 0 alloc/op
   - `Build SELECT with JOINs`: ~1.1 µs/op

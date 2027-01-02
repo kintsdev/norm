@@ -1258,6 +1258,7 @@ func TestConditionDSLAndStructOps(t *testing.T) {
 	}
 
 	// UpdateStructByPK placeholder and arg ordering with WHERE
+	u.ID = out[0].ID
 	u.Username = "dsl2"
 	if _, err := kn.Query().Table("users").UpdateStructByPK(ctx, &u, "id"); err != nil {
 		t.Fatalf("update struct by pk: %v", err)
@@ -1436,7 +1437,7 @@ func TestMigrationPlanFormatting(t *testing.T) {
 		t.Fatalf("expected formatted output header, got: \n%s", out)
 	}
 	// should contain at least one section for a table or schema_migrations
-	if !(strings.Contains(out, "[type_tests]") || strings.Contains(out, "[schema_migrations]")) {
+	if !strings.Contains(out, "[type_tests]") && !strings.Contains(out, "[schema_migrations]") {
 		t.Fatalf("expected formatted output with table sections, got: \n%s", out)
 	}
 	// if warnings present, ensure section exists
@@ -1528,6 +1529,8 @@ func (l *captureLogger) Error(msg string, fields ...kintsnorm.Field) {
 	l.entries = append(l.entries, logEntry{level: "error", msg: msg, fields: fields})
 }
 
+type corrID struct{} // context key
+
 func TestStructuredLogging_ContextFields_SlowQuery_And_ParamMasking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1545,7 +1548,7 @@ func TestStructuredLogging_ContextFields_SlowQuery_And_ParamMasking(t *testing.T
 		kintsnorm.WithLogger(lg),
 		kintsnorm.WithLogMode(kintsnorm.LogInfo),
 		kintsnorm.WithLogContextFields(func(ctx context.Context) []kintsnorm.Field {
-			if v := ctx.Value("corr_id"); v != nil {
+			if v := ctx.Value(corrID{}); v != nil {
 				return []kintsnorm.Field{{Key: "corr_id", Value: v}}
 			}
 			return nil
@@ -1558,7 +1561,7 @@ func TestStructuredLogging_ContextFields_SlowQuery_And_ParamMasking(t *testing.T
 	}
 	defer func() { _ = kn2.Close() }()
 
-	ctx = context.WithValue(ctx, "corr_id", "e2e-123")
+	ctx = context.WithValue(ctx, corrID{}, "e2e-123")
 
 	// fast query -> should log query with masked args and include corr_id
 	var rows []map[string]any
@@ -1821,8 +1824,7 @@ func TestErrorMapping_CircuitBreakerOpen(t *testing.T) {
 	// fill cfg DSN
 	cfg.SSLMode = "disable"
 	cfg.Host = host
-	p, _ := strconv.Atoi(port)
-	cfg.Port = p
+	cfg.Port = atoiPort(t, port)
 	cfg.Database = dbname
 	cfg.Username = user
 	cfg.Password = pass
@@ -1832,9 +1834,14 @@ func TestErrorMapping_CircuitBreakerOpen(t *testing.T) {
 	}
 	defer func() { _ = knb.Close() }()
 
-	// first failing query trips the breaker
 	var rows []map[string]any
+	// a statement the database rejects does not
 	_ = knb.Query().Raw("SELECT * FROM not_a_table").Find(ctx, &rows)
+	if err := knb.Query().Raw("SELECT 1").Find(ctx, &rows); err != nil {
+		t.Fatalf("a rejected statement opened the circuit: %v", err)
+	}
+	// a lost connection trips the breaker
+	_ = knb.Query().Raw("SELECT pg_terminate_backend(pg_backend_pid())").Find(ctx, &rows)
 	// subsequent query should be blocked by open circuit and map to connection error
 	err = knb.Query().Raw("SELECT 1").Find(ctx, &rows)
 	var oe *kintsnorm.ORMError
@@ -2060,6 +2067,7 @@ func TestManualMigrationsUpDown(t *testing.T) {
 		t.Fatalf("expected at least +2 migration rows, before=%d after=%d", before, afterUp)
 	}
 
+	t.Cleanup(func() { kn.SetManualMigrationOptions(migration.ManualOptions{}) }) // kn is shared
 	// safety: default blocks DROP COLUMN/TABLE
 	if err := kn.MigrateDownDir(ctx, dir, 1); err == nil {
 		t.Fatalf("expected safety gate to block DROP COLUMN by default")
@@ -2098,6 +2106,16 @@ func getenvDefault(k, def string) string {
 		return def
 	}
 	return v
+}
+
+// atoiPort turns PGPORT into Config.Port; a Config without a port silently means 5432.
+func atoiPort(t *testing.T, port string) int {
+	t.Helper()
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatalf("bad PGPORT %q: %v", port, err)
+	}
+	return p
 }
 
 func waitTCP(host, port string, timeout time.Duration) error {

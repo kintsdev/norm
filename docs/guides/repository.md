@@ -38,4 +38,12 @@ _ = repo.Upsert(ctx, &User{Email: "u@example.com", Username: "u2", Password: "pw
 _, _ = repo.CreateCopyFrom(ctx, []*User{{Email: "b@x", Username: "b", Password: "pw"}}, "email", "username", "password")
 ```
 
+The table is the one `AutoMigrate` creates: the result of the model's `TableName()` method, or else the plural of the struct name in snake case.
 
+Methods that take an id compare it with the column tagged `primary_key`. With a composite key they use `id`; `Update` uses all key columns.
+
+`UpdatePartial` sets `on_update:now()` columns and increments the `version` column, like `Update`.
+
+`CreateBatch` inserts all entities or none. It runs every `BeforeCreate` hook before the first insert and every `AfterCreate` hook after the last one, still inside its transaction.
+
+`Create` and `Upsert` leave zero-valued fields with a `default:` tag to the database. `Upsert` still writes such a field when you list its column in the conflict or update columns.

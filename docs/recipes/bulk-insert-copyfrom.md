@@ -11,6 +11,4 @@ count, err := repo.CreateCopyFrom(ctx,
 
 Notes:
 
-- Requires pool executor (works with repository created from the client; not within a transaction-bound executor).
-
-
+- On a repository bound to a transaction (`tx.Exec()`), the rows are copied within that transaction.

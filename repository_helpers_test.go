@@ -1,7 +1,6 @@
 package norm
 
 import (
-	"reflect"
 	"testing"
 	"time"
 )
@@ -16,14 +15,6 @@ func TestRepo_TableName(t *testing.T) {
 	r := &repo[repoUser]{}
 	if r.tableName() != "repo_users" {
 		t.Fatalf("table name: %s", r.tableName())
-	}
-}
-
-func TestRepo_OnUpdateNowColumns(t *testing.T) {
-	r := &repo[repoUser]{}
-	cols := r.onUpdateNowColumns(reflect.TypeFor[repoUser]())
-	if !cols["updated_at"] {
-		t.Fatalf("expected updated_at")
 	}
 }
 

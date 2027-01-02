@@ -26,4 +26,4 @@ func (u *User) AfterUpdate(ctx context.Context) error {
 }
 ```
 
-
+`CreateBatch` runs every `BeforeCreate` hook before the first insert and every `AfterCreate` hook after the last one, before the commit.
