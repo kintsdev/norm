@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["16", "17", "18"]
+        postgres: ["16", "17", "18", "19"]
 
     services:
       postgres:
@@ -35,11 +35,10 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: "^1.26"
+          go-version: "^1.27"
 
       - name: Lint
         uses: golangci/golangci-lint-action@v9
-        continue-on-error: true
         with:
           version: latest
           args: --timeout=5m
@@ -91,9 +90,4 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
           PGDATABASE: postgres
-        run: |
-          go test -coverpkg=./... ./... -coverprofile=coverage.out -covermode=atomic
-          coverage=$(go tool cover -func=coverage.out | awk '/total:/ {print $3}' | sed 's/%//')
-          echo "Coverage: ${coverage}%"
-          threshold=80
-          awk -v c=$coverage -v t=$threshold 'BEGIN { if (c+0 < t) { printf("Coverage %.1f%% is below threshold %d%%\n", c, t); exit 1 } else { printf("Coverage OK: %.1f%% (threshold %d%%)\n", c, t); exit 0 } }'
+        run: make test-coverage

@@ -53,11 +53,12 @@ tidy:
 test:
 	go test ./...
 
+# examples are demo programs that CI runs on their own, so they do not count
 test-coverage:
-	go test -coverpkg=./... ./... -coverprofile=coverage.out -covermode=atomic
+	go test -coverpkg=$$(go list ./... | grep -v /examples | paste -sd, -) ./... -coverprofile=coverage.out -covermode=atomic
 	@echo "Checking coverage threshold..."
 	@coverage=$$(go tool cover -func=coverage.out | awk '/total:/ {print $$3}' | sed 's/%//'); \
-	threshold=80; \
+	threshold=90; \
 	awk -v c=$$coverage -v t=$$threshold 'BEGIN { if (c+0 < t) { printf("Coverage %.1f%% is below threshold %d%%\n", c, t); exit 1 } else { printf("Coverage OK: %.1f%% (threshold %d%%)\n", c, t); exit 0 } }'
 
 lint:
