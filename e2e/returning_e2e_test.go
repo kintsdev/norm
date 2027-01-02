@@ -287,32 +287,36 @@ func TestFindPageErrors(t *testing.T) {
 func TestTxOptions(t *testing.T) {
 	db, repo := retItems(t)
 	ctx := testCtx(t)
-	begin := func(opts *kintsnorm.TxOptions) kintsnorm.Transaction {
+	// one transaction at a time: each holds a connection, and the pool may have few
+	in := func(opts *kintsnorm.TxOptions, fn func(tx kintsnorm.Transaction)) {
+		t.Helper()
 		tx, err := db.Tx().BeginTx(ctx, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-		return tx
+		defer func() { _ = tx.Rollback(ctx) }()
+		fn(tx)
 	}
-	setting := func(tx kintsnorm.Transaction, name string) (value string) {
-		if err := tx.Exec().QueryRow(ctx, "SHOW "+name).Scan(&value); err != nil {
-			t.Fatal(err)
+	wantSettings := func(opts *kintsnorm.TxOptions, want string) {
+		t.Helper()
+		in(opts, func(tx kintsnorm.Transaction) {
+			var got string
+			err := tx.Exec().QueryRow(ctx, "SELECT current_setting('transaction_isolation') || ', read only ' || current_setting('transaction_read_only')").Scan(&got)
+			if err != nil || got != want {
+				t.Errorf("%+v: %s, err %v, want %s", opts, got, err, want)
+			}
+		})
+	}
+	wantSettings(nil, "read committed, read only off")
+	wantSettings(&kintsnorm.TxOptions{}, "read committed, read only off")
+	wantSettings(&kintsnorm.TxOptions{Isolation: pgx.Serializable}, "serializable, read only off")
+	wantSettings(&kintsnorm.TxOptions{ReadOnly: true}, "read committed, read only on")
+
+	in(&kintsnorm.TxOptions{ReadOnly: true}, func(tx kintsnorm.Transaction) {
+		if err := kintsnorm.NewRepositoryWithExecutor[retItem](db, tx.Exec()).Create(ctx, &retItem{Code: "x"}); err == nil {
+			t.Errorf("a read-only transaction accepted a write")
 		}
-		return value
-	}
-	for _, opts := range []*kintsnorm.TxOptions{nil, {}} {
-		if tx := begin(opts); setting(tx, "transaction_isolation") != "read committed" || setting(tx, "transaction_read_only") != "off" {
-			t.Errorf("options %+v do not keep the defaults", opts)
-		}
-	}
-	if got := setting(begin(&kintsnorm.TxOptions{Isolation: pgx.Serializable}), "transaction_isolation"); got != "serializable" {
-		t.Errorf("isolation: %s", got)
-	}
-	readOnly := begin(&kintsnorm.TxOptions{ReadOnly: true})
-	if err := kintsnorm.NewRepositoryWithExecutor[retItem](db, readOnly.Exec()).Create(ctx, &retItem{Code: "x"}); err == nil {
-		t.Errorf("a read-only transaction accepted a write")
-	}
+	})
 	if n, err := repo.Count(ctx); err != nil || n != 0 {
 		t.Errorf("%d rows, err %v", n, err)
 	}
