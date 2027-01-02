@@ -74,6 +74,20 @@ func (r *repo[T]) audit(ctx context.Context, action AuditAction, entityID any, e
 	})
 }
 
+// auditInsert is audit for an entity that was inserted. Its key is only known if that succeeded.
+func (r *repo[T]) auditInsert(ctx context.Context, action AuditAction, v reflect.Value, entity any, query string, err error) {
+	if r.kn == nil || r.kn.auditHook == nil {
+		return // CreateBatch gets here for every row
+	}
+	var id any
+	m := core.StructMapper(v.Type())
+	isSet := func(key core.Field) bool { return !v.FieldByIndex(key.Index).IsZero() }
+	if err == nil && slices.ContainsFunc(m.PrimaryKeys, isSet) {
+		id = entityKey(m, v).id
+	}
+	r.audit(ctx, action, id, entity, query, err)
+}
+
 func (r *repo[T]) tableName() string { return tableName(reflect.TypeFor[T]()) }
 
 // model returns the mapping of T. Every operation starts with it, because T can be any type.
@@ -150,7 +164,7 @@ func (r *repo[T]) Create(ctx context.Context, entity *T) error {
 	row := insertFields(v, false)
 	insert := r.insertSQL("", row)
 	err = r.retry(ctx, func() error { return r.insert(ctx, insert, v, row) })
-	r.audit(ctx, AuditActionCreate, entityID(v, err), entity, insert.query, err)
+	r.auditInsert(ctx, AuditActionCreate, v, entity, insert.query, err)
 	if err != nil {
 		return err
 	}
@@ -215,15 +229,6 @@ func (r *repo[T]) insert(ctx context.Context, s statement, v reflect.Value, row 
 	return err
 }
 
-// entityID returns the key of an entity that was written without an error, for the audit log
-func entityID(v reflect.Value, err error) any {
-	isZero := func(key core.Field) bool { return v.FieldByIndex(key.Index).IsZero() }
-	if m := core.StructMapper(v.Type()); err == nil && slices.ContainsFunc(m.PrimaryKeys, func(key core.Field) bool { return !isZero(key) }) {
-		return entityKey(m, v).id
-	}
-	return nil
-}
-
 // CreateBatch inserts all entities or none and sets their fields like Create. It runs in a
 // transaction, which is a savepoint on a tx-bound repository. All BeforeCreate hooks run before the
 // first insert, all AfterCreate hooks after the last one.
@@ -260,7 +265,7 @@ func (r *repo[T]) CreateBatch(ctx context.Context, entities []*T) error {
 	err := r.sendInserts(ctx, begin, inserts, entities)
 	for _, insert := range inserts {
 		for i := insert.from; i < insert.to; i++ {
-			r.audit(ctx, AuditActionCreate, entityID(values[i], err), entities[i], insert.query, err)
+			r.auditInsert(ctx, AuditActionCreate, values[i], entities[i], insert.query, err)
 		}
 	}
 	return err
@@ -812,7 +817,7 @@ func (r *repo[T]) Upsert(ctx context.Context, entity *T, conflictCols []string, 
 	row := insertFields(v, false, slices.Concat(conflictCols, updateCols)...)
 	insert := r.insertSQL(fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(quoteIdentifiers(conflictCols), ", "), strings.Join(setParts, ", ")), row)
 	err = r.insert(ctx, insert, v, row)
-	r.audit(ctx, AuditActionUpsert, entityID(v, err), entity, insert.query, err)
+	r.auditInsert(ctx, AuditActionUpsert, v, entity, insert.query, err)
 	if err != nil {
 		return err
 	}
